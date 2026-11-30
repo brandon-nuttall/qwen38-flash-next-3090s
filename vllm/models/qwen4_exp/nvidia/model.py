@@ -3,9 +3,11 @@
 # Modified by the Merlin project; see NOTICE.
 """Inference-only Qwen4Exp model."""
 
+import json
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from itertools import islice
+from pathlib import Path
 
 import torch
 from torch import nn
@@ -14,7 +16,12 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.distributed import (
+    get_pp_group,
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+)
+from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.utils import (
@@ -100,7 +107,25 @@ from vllm.v1.kv_cache_interface import MambaSpec
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
 from .hyperconnection import GatedResidual, HyperConnectionConfig
+from .looped import (
+    OP_RECV_TENSOR,
+    OP_SEND_PASS0,
+    OP_SEND_TENSOR,
+    FlashLoopRuntimeConfig,
+    HCPreFoldedCrossPassMixer,
+    HCPreFoldedWorkspaceEntry,
+    apply_loopcd_hidden,
+    build_and_wrap_layer_loras,
+    clamp_slot,
+    compute_loop_pp_topology,
+    extra_pass_tag,
+    load_loop_checkpoint,
+    set_loop_cd_omega,
+    tie_extra_pass_layer,
+    zero_loop_adapters,
+)
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
+from .mtp_kv_scales import qsa_kv_scale_entries
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention, load_qsa_static_kv_scales
@@ -268,11 +293,14 @@ def _maybe_load_qsa_static_kv_scales(model: nn.Module) -> None:
             f"Qwen4Exp QSA: {_QSA_KV_SCALES_ENV} is set but the model has no "
             "QSA (indexer) attention layers"
         )
-    if local_qsa:
-        stack, sep, tail = local_qsa[0].layer_name.rpartition(".layers.")
+    pass0_qsa = [m for m in local_qsa if ".loop_pass_" not in m.layer_name]
+    extra_qsa = [m for m in local_qsa if ".loop_pass_" in m.layer_name]
+
+    if pass0_qsa:
+        stack, sep, tail = pass0_qsa[0].layer_name.rpartition(".layers.")
         if not sep or not tail.split(".")[0].isdigit():
             raise ValueError(
-                f"Qwen4Exp QSA: unexpected layer name {local_qsa[0].layer_name!r}"
+                f"Qwen4Exp QSA: unexpected layer name {pass0_qsa[0].layer_name!r}"
             )
         layers_path = f"{stack}.layers"
     else:
@@ -282,22 +310,70 @@ def _maybe_load_qsa_static_kv_scales(model: nn.Module) -> None:
         )
         if layers_path is None:
             raise ValueError("Qwen4Exp QSA: cannot locate the decoder layer stack")
-    expected = {
+        stack = layers_path.rsplit(".layers", 1)[0]
+
+    expected_pass0 = {
         f"{layers_path}.{idx}.self_attn.attn" for idx in inner._qsa_layer_ids
     }
-    if not local_qsa:
-        # A pipeline stage without a full-attention layer (only for a very
-        # uneven split): validate the complete sidecar here too, apply nothing.
-        logger.warning(
-            "Qwen4Exp QSA: this pipeline stage holds no QSA layer "
-            "(pipeline layers %d-%d); sidecar %s validated, nothing to apply",
-            inner.start_layer,
-            inner.end_layer,
-            path,
+    raw_sidecar = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw_sidecar, dict):
+        raise ValueError(f"{path} must contain a JSON object keyed by layer name")
+    raw_entries = qsa_kv_scale_entries(raw_sidecar, Path(path), mtp=False)
+    has_explicit_extra = any(".loop_pass_" in key for key in raw_entries)
+
+    if has_explicit_extra:
+        expected = set(expected_pass0)
+        lcfg = getattr(inner, "loop_cfg", None)
+        if lcfg is not None and lcfg.num_passes > 1:
+            for extra_idx in range(lcfg.num_passes - 1):
+                tag = extra_pass_tag(extra_idx)
+                for idx in inner._qsa_layer_ids:
+                    if lcfg.core_start <= idx < lcfg.core_end:
+                        expected.add(f"{stack}.{tag}.layers.{idx}.self_attn.attn")
+        if not local_qsa:
+            logger.warning(
+                "Qwen4Exp QSA: this pipeline stage holds no QSA layer "
+                "(pipeline layers %d-%d); sidecar %s validated, nothing to apply",
+                inner.start_layer,
+                inner.end_layer,
+                path,
+            )
+        applied = load_qsa_static_kv_scales(
+            model, path, strict=True, expected_layer_names=expected
         )
-    applied = load_qsa_static_kv_scales(
-        model, path, strict=True, expected_layer_names=expected
-    )
+    else:
+        if not pass0_qsa:
+            logger.warning(
+                "Qwen4Exp QSA: this pipeline stage holds no pass-0 QSA layer "
+                "(pipeline layers %d-%d); sidecar %s validated, nothing to apply",
+                inner.start_layer,
+                inner.end_layer,
+                path,
+            )
+        target_map = {layer.layer_name: layer for layer in pass0_qsa}
+        applied = load_qsa_static_kv_scales(
+            target_map if pass0_qsa else model,
+            path,
+            strict=True,
+            expected_layer_names=expected_pass0,
+        )
+        if extra_qsa:
+            pass0_by_id = {
+                int(layer.layer_name.rsplit(".layers.", 1)[1].split(".")[0]): layer
+                for layer in pass0_qsa
+            }
+            with torch.no_grad():
+                for ex in extra_qsa:
+                    lid = int(ex.layer_name.rsplit(".layers.", 1)[1].split(".")[0])
+                    src = pass0_by_id[lid]
+                    k_val = float(src._k_scale.item())
+                    v_val = float(src._v_scale.item())
+                    ex._k_scale.fill_(k_val)
+                    ex._v_scale.fill_(v_val)
+                    ex._k_scale_float = k_val
+                    ex._v_scale_float = v_val
+            applied = sorted([*applied, *(ex.layer_name for ex in extra_qsa)])
+        expected = expected_pass0 | {ex.layer_name for ex in extra_qsa}
     shown = ", ".join(sorted(applied)[:4])
     logger.info(
         "Qwen4Exp QSA: applied static K/V scales from %s to %d of %d layer(s) "
@@ -629,10 +705,113 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         # one top-k index buffer (vllm/merlin/qsa_shared_index.py).
         from vllm.merlin.qsa_shared_index import shared_qsa_index_buffers
 
+        self.loop_cfg = FlashLoopRuntimeConfig.from_env()
+        self.loop_topology = None
+        self.loop_skips_worker_pp_send = False
+        self.loop_workspace_entry: HCPreFoldedWorkspaceEntry | None = None
+        self.loop_core_mixers = nn.ModuleList()
+        self.loop_pass_layers = nn.ModuleList()
+        self.loop_residual_gates = nn.ParameterList()
+        self._loop_core_mixers_by_layer: dict[int, HCPreFoldedCrossPassMixer] = {}
+        self._loop_lora_stores: dict[str, Any] = {}
+        self._loop_lora_wrappers: list[Any] = []
+        self._loop_adapters_attached = False
+        self._loop_vllm_config = vllm_config
+        self._loop_prefix = prefix
+
         with shared_qsa_index_buffers(f"{prefix}.layers"):
             self.start_layer, self.end_layer, self.layers = make_layers(
                 config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
             )
+            if self.loop_cfg is not None and self.loop_cfg.num_passes > 1:
+                for pid in getattr(config, "ple_layer_ids", None) or []:
+                    phys = int(pid) - 1
+                    if phys < 0 or phys >= self.loop_cfg.core_start:
+                        raise ValueError(
+                            f"Looped Qwen4Exp requires PLE layer {pid} (phys {phys}) < "
+                            f"core_start={self.loop_cfg.core_start}"
+                        )
+                pp_group = get_pp_group()
+                stage_ranges = [
+                    get_pp_indices(config.num_hidden_layers, r, pp_group.world_size)
+                    for r in range(pp_group.world_size)
+                ]
+                self.loop_topology = compute_loop_pp_topology(
+                    pp_rank=pp_group.rank_in_group,
+                    pp_size=pp_group.world_size,
+                    stage_ranges=stage_ranges,
+                    core_start=self.loop_cfg.core_start,
+                    core_end=self.loop_cfg.core_end,
+                    num_passes=self.loop_cfg.num_passes,
+                )
+                self.loop_skips_worker_pp_send = self.loop_topology.skips_worker_pp_send
+                for extra_idx in range(self.loop_cfg.num_passes - 1):
+                    tag = extra_pass_tag(extra_idx)
+                    pass_prefix = (
+                        f"{prefix}.{tag}.layers" if prefix else f"{tag}.layers"
+                    )
+                    pass_modules = nn.ModuleList()
+                    for lid in self.loop_topology.local_core_ids:
+                        extra_layer = Qwen4ExpDecoderLayer(
+                            vllm_config,
+                            layer_type=config.layer_types[lid],
+                            prefix=f"{pass_prefix}.{lid}",
+                        )
+                        tie_extra_pass_layer(extra_layer, self.layers[lid])
+                        pass_modules.append(extra_layer)
+                    self.loop_pass_layers.append(pass_modules)
+
+                for lid in self.loop_topology.local_core_ids:
+                    mixer = HCPreFoldedCrossPassMixer(
+                        hidden_size=config.hidden_size,
+                        hc_count=config.hc_count,
+                        rank=self.loop_cfg.mixer_rank,
+                        max_extra_passes=self.loop_cfg.max_extra_passes,
+                        eps=config.rms_norm_eps,
+                    )
+                    self.loop_core_mixers.append(mixer)
+                    self._loop_core_mixers_by_layer[lid] = mixer
+
+                if (
+                    self.loop_topology.pp_rank == self.loop_topology.core_first_stage
+                    and self.loop_cfg.mode == "gated_workspace"
+                ):
+                    self.loop_workspace_entry = HCPreFoldedWorkspaceEntry(
+                        hidden_size=config.hidden_size,
+                        hc_count=config.hc_count,
+                        rank=self.loop_cfg.entry_rank,
+                        max_extra_passes=self.loop_cfg.max_extra_passes,
+                        eps=config.rms_norm_eps,
+                    )
+                if (
+                    self.loop_topology.pp_rank == self.loop_topology.core_last_stage
+                    and self.loop_cfg.mode == "residual_refine"
+                ):
+                    self.loop_residual_gates = nn.ParameterList([
+                        nn.Parameter(
+                            torch.zeros(
+                                config.hidden_size * config.hc_count,
+                                dtype=torch.float32,
+                            )
+                        )
+                        for _ in range(self.loop_cfg.max_passes - 1)
+                    ])
+
+        if (
+            self.loop_topology is not None
+            and self.loop_topology.needs_loop_comm
+        ):
+            self.register_buffer(
+                "_loop_recv_buf",
+                torch.empty(
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    config.hidden_size * config.hc_count,
+                    dtype=vllm_config.model_config.dtype,
+                ),
+                persistent=False,
+            )
+        else:
+            self.register_buffer("_loop_recv_buf", None, persistent=False)
         self.is_fused_shared_expert_enabled = is_model_fused_shared_expert_compatible(
             self.layers,
             Qwen4ExpSparseMoeBlock,
@@ -699,6 +878,503 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             raise RuntimeError("PLE inputs were not prepared")
         ple.start_prefetch(input_ids, query_start_loc, ngram_context)
 
+    def attach_loop_adapters_and_load(self) -> None:
+        """Wrap extra-pass core + coda projections in ``SlicedLoRALinear`` and load adapter ckpt.
+
+        Called from ``process_weights_after_loading()`` after ``AutoWeightsLoader``
+        and quantization kernel repacking have completed on untouched base layers.
+        """
+        if (
+            self._loop_adapters_attached
+            or self.loop_cfg is None
+            or self.loop_cfg.num_passes <= 1
+        ):
+            return
+        cfg = self.loop_cfg
+        topo = self.loop_topology
+        assert topo is not None
+
+        # Resolve local device from loaded layers or final mixer.
+        target_dev = torch.device("cpu")
+        for lid in range(self.start_layer, self.end_layer):
+            p = next(self.layers[lid].parameters(), None)
+            if p is not None and p.device.type != "meta":
+                target_dev = p.device
+                break
+        else:
+            if self.hyper_connection_mixer is not None:
+                p = next(self.hyper_connection_mixer.parameters(), None)
+                if p is not None and p.device.type != "meta":
+                    target_dev = p.device
+
+        if self.loop_workspace_entry is not None:
+            self.loop_workspace_entry.to(target_dev)
+        self.loop_core_mixers.to(target_dev)
+        if len(self.loop_residual_gates) > 0:
+            self.loop_residual_gates.to(target_dev)
+        if self._loop_recv_buf is not None:
+            self._loop_recv_buf = self._loop_recv_buf.to(target_dev)
+
+        tp_rank = get_tensor_model_parallel_rank()
+        tp_size = get_tensor_model_parallel_world_size()
+
+        for extra_idx, pass_modules in enumerate(self.loop_pass_layers):
+            p_idx = extra_idx
+            rem_idx = cfg.num_passes - 2 - extra_idx
+            for local_offset, lid in enumerate(topo.local_core_ids):
+                wrappers = build_and_wrap_layer_loras(
+                    target_layer=pass_modules[local_offset],
+                    key_prefix=f"core_steps.{lid - cfg.core_start}.layer",
+                    stores=self._loop_lora_stores,
+                    model_config=self.config,
+                    loop_cfg=cfg,
+                    is_core=True,
+                    p_idx=p_idx,
+                    rem_idx=rem_idx,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                )
+                self._loop_lora_wrappers.extend(wrappers)
+
+        coda_end = min(self.config.num_hidden_layers, cfg.core_end + cfg.coda_lora_layers)
+        for lid in topo.local_coda_ids:
+            if lid >= coda_end:
+                continue
+            wrappers = build_and_wrap_layer_loras(
+                target_layer=self.layers[lid],
+                key_prefix=f"coda.{lid - cfg.core_end}",
+                stores=self._loop_lora_stores,
+                model_config=self.config,
+                loop_cfg=cfg,
+                is_core=False,
+                p_idx=None,
+                rem_idx=None,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+            )
+            self._loop_lora_wrappers.extend(wrappers)
+
+        for store in self._loop_lora_stores.values():
+            store.to(target_dev)
+
+        self._loop_adapters_attached = True
+
+        if cfg.ckpt_path:
+            load_loop_checkpoint(self, cfg.ckpt_path)
+        else:
+            zero_loop_adapters(self)
+
+        for w in self._loop_lora_wrappers:
+            w.set_ablate(bool(cfg.ablate))
+
+    def _run_layer_slice(
+        self,
+        layer_pairs: Sequence[tuple[int, nn.Module]],
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        query_start_loc: torch.Tensor | None,
+        ngram_context: torch.Tensor | None,
+        deepstack_input_embeds: IntermediateTensors | None,
+        aux_hidden_states: list[torch.Tensor],
+        record_aux: bool,
+        block_output: torch.Tensor | None = None,
+        injection: torch.Tensor | None = None,
+        last_layer: nn.Module | None = None,
+        m_prev_mix: torch.Tensor | None = None,
+        mixers: Sequence[HCPreFoldedCrossPassMixer] | None = None,
+        p_idx: int = 0,
+        rem_idx: int = 0,
+        max_slot: int | None = None,
+        ablate: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, nn.Module | None]:
+        n = len(layer_pairs)
+        if n == 0:
+            return hidden_states, block_output, injection, last_layer
+        self._start_layer_ple_prefetch(
+            layer_pairs[0][1], input_ids, query_start_loc, ngram_context
+        )
+        for i, (layer_idx, layer) in enumerate(layer_pairs):
+            if mixers is not None and not ablate:
+                if block_output is not None and last_layer is not None:
+                    hidden_states = last_layer.mlp_hyper_connection.combine(
+                        hidden_states, block_output, injection
+                    )
+                    block_output = None
+                    injection = None
+                assert m_prev_mix is not None
+                hidden_states = mixers[i](
+                    hidden_states, m_prev_mix, p_idx, rem_idx, max_slot=max_slot
+                )
+            last_layer = layer
+            if i + 1 < n:
+                self._start_layer_ple_prefetch(
+                    layer_pairs[i + 1][1], input_ids, query_start_loc, ngram_context
+                )
+            hidden_states, block_output, injection = layer(
+                hidden_states=hidden_states,
+                prev_block_output=block_output,
+                prev_injection=injection,
+                positions=positions,
+                input_ids=input_ids,
+                query_start_loc=query_start_loc,
+                ngram_context=ngram_context,
+            )
+            if deepstack_input_embeds is not None and layer_idx < len(
+                deepstack_input_embeds
+            ):
+                deepstack_embed = deepstack_input_embeds[
+                    f"deepstack_input_embeds_{layer_idx}"
+                ]
+                if self.use_hc_sequence_parallel:
+                    deepstack_embed = sp_shard(deepstack_embed)
+                deepstack_embed = (
+                    deepstack_embed.unsqueeze(-2)
+                    .expand(
+                        *deepstack_embed.shape[:-1],
+                        self.config.hc_count,
+                        self.config.hidden_size,
+                    )
+                    .flatten(-2)
+                )
+                hidden_states = layer.mlp_hyper_connection.combine(
+                    hidden_states, block_output, injection
+                )
+                block_output = None
+                injection = None
+                hidden_states = hidden_states + deepstack_embed
+            if record_aux and (layer_idx + 1) in self.aux_hidden_state_layers:
+                aux_hidden_states.append(
+                    self._aux_hidden_state(layer, hidden_states, block_output, injection)
+                )
+        return hidden_states, block_output, injection, last_layer
+
+    def _forward_looped(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        ngram_context: torch.Tensor | None = None,
+        deepstack_input_embeds: IntermediateTensors | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
+        if not self._loop_adapters_attached:
+            self.attach_loop_adapters_and_load()
+        cfg = self.loop_cfg
+        topo = self.loop_topology
+        assert cfg is not None and topo is not None
+
+        if get_pp_group().is_first_rank:
+            if inputs_embeds is not None:
+                hidden_states = inputs_embeds
+            else:
+                if input_ids is None:
+                    raise ValueError("input_ids or inputs_embeds is required")
+                hidden_states = self.embed_input_ids(input_ids)
+            if self.use_hc_sequence_parallel:
+                if (
+                    self.use_sequence_parallel
+                    and envs.VLLM_MOE_SKIP_PADDING
+                    and is_forward_context_available()
+                ):
+                    forward_context = get_forward_context()
+                    forward_context.is_padding = sp_padding_mask(
+                        forward_context.is_padding, hidden_states
+                    )
+                hidden_states = sp_shard(hidden_states)
+            hidden_states = hidden_states.repeat(1, self.config.hc_count)
+        else:
+            if intermediate_tensors is None:
+                raise ValueError("pipeline stage requires intermediate tensors")
+            hidden_states = intermediate_tensors["hidden_states"]
+
+        full_num_tokens = positions.shape[-1]
+        n_tok = hidden_states.shape[0]
+        remote_aux = self.collect_remote_aux_hidden_states(intermediate_tensors)
+        aux_hidden_states: list[torch.Tensor] = []
+        block_output: torch.Tensor | None = None
+        injection: torch.Tensor | None = None
+        last_layer: nn.Module | None = None
+        ablate = bool(cfg.ablate)
+        max_slot = cfg.max_trained_slot
+        T = cfg.num_passes
+
+        # 1. Prelude layers on this rank
+        prelude_pairs = [(lid, self.layers[lid]) for lid in topo.local_prelude_ids]
+        hidden_states, block_output, injection, last_layer = self._run_layer_slice(
+            prelude_pairs,
+            hidden_states,
+            positions,
+            input_ids,
+            query_start_loc,
+            ngram_context,
+            deepstack_input_embeds,
+            aux_hidden_states,
+            record_aux=True,
+            block_output=block_output,
+            injection=injection,
+            last_layer=last_layer,
+        )
+
+        # Pure prelude stage (e.g. stage 0 of [12, 12, 12, 12]) finishes here.
+        if not topo.is_core_stage and topo.local_start < cfg.core_start:
+            if last_layer is not None and block_output is not None:
+                hidden_states = last_layer.mlp_hyper_connection.combine(
+                    hidden_states, block_output, injection
+                )
+            return IntermediateTensors(
+                {
+                    "hidden_states": hidden_states,
+                    **self.pack_local_aux_hidden_states(aux_hidden_states),
+                }
+            )
+
+        # 2. Core passes 0..T-1 (on core stages)
+        if topo.is_core_stage:
+            anchor = hidden_states  # assigned properly at core_first_stage
+            if topo.pp_rank == topo.core_first_stage:
+                if last_layer is not None and block_output is not None:
+                    hidden_states = last_layer.mlp_hyper_connection.combine(
+                        hidden_states, block_output, injection
+                    )
+                    block_output = None
+                    injection = None
+                anchor = hidden_states
+
+            core_pass0_pairs = [(lid, self.layers[lid]) for lid in topo.local_core_ids]
+            hidden_states, block_output, injection, last_layer = self._run_layer_slice(
+                core_pass0_pairs,
+                hidden_states,
+                positions,
+                input_ids,
+                query_start_loc,
+                ngram_context,
+                deepstack_input_embeds,
+                aux_hidden_states,
+                record_aux=(T == 1),
+                block_output=block_output,
+                injection=injection,
+                last_layer=last_layer,
+            )
+            if last_layer is not None and block_output is not None:
+                hidden_states = last_layer.mlp_hyper_connection.combine(
+                    hidden_states, block_output, injection
+                )
+                block_output = None
+                injection = None
+
+            m_prev_local = hidden_states
+            h_ref = hidden_states
+
+            if topo.is_cross_pp_core and topo.pp_rank < topo.core_last_stage:
+                packed_aux = self.pack_local_aux_hidden_states(aux_hidden_states)
+                aux_keys = sorted(packed_aux.keys())
+                aux_tensors = [packed_aux[k] for k in aux_keys]
+                dummy_recv = self._loop_recv_buf[:1]
+                torch.ops.vllm.qwen4_exp_loop_pp_handoff(
+                    hidden_states,
+                    dummy_recv,
+                    OP_SEND_PASS0,
+                    topo.pp_rank + 1,
+                    ",".join(aux_keys),
+                    aux_tensors,
+                )
+
+            # Extra passes p = 1..T-1
+            for p in range(1, T):
+                p_idx = p - 1
+                rem_idx = (T - 1) - p
+
+                if topo.is_cross_pp_core:
+                    recv_view = self._loop_recv_buf[:n_tok]
+                    if topo.pp_rank == topo.core_last_stage:
+                        torch.ops.vllm.qwen4_exp_loop_pp_handoff(
+                            m_prev_local,
+                            recv_view,
+                            OP_SEND_TENSOR,
+                            topo.core_first_stage,
+                            "",
+                            [],
+                        )
+                        for mid in range(topo.core_first_stage + 1, topo.core_last_stage):
+                            torch.ops.vllm.qwen4_exp_loop_pp_handoff(
+                                m_prev_local,
+                                recv_view,
+                                OP_SEND_TENSOR,
+                                mid,
+                                "",
+                                [],
+                            )
+                    else:
+                        torch.ops.vllm.qwen4_exp_loop_pp_handoff(
+                            anchor,
+                            recv_view,
+                            OP_RECV_TENSOR,
+                            topo.core_last_stage,
+                            "",
+                            [],
+                        )
+                        m_prev_local = recv_view.clone()
+
+                if topo.pp_rank == topo.core_first_stage:
+                    if ablate or cfg.mode == "anchor_reset":
+                        hidden_states = anchor
+                    elif cfg.mode == "gated_workspace":
+                        assert self.loop_workspace_entry is not None
+                        hidden_states = self.loop_workspace_entry(
+                            anchor, m_prev_local, p_idx, rem_idx, max_slot=max_slot
+                        )
+                    elif cfg.mode == "residual_refine":
+                        hidden_states = m_prev_local
+                    else:
+                        raise ValueError(f"Unknown looped mode {cfg.mode!r}")
+                else:
+                    recv_view = self._loop_recv_buf[:n_tok]
+                    torch.ops.vllm.qwen4_exp_loop_pp_handoff(
+                        m_prev_local,
+                        recv_view,
+                        OP_RECV_TENSOR,
+                        topo.pp_rank - 1,
+                        "",
+                        [],
+                    )
+                    hidden_states = recv_view
+
+                extra_pairs = [
+                    (lid, self.loop_pass_layers[p_idx][offset])
+                    for offset, lid in enumerate(topo.local_core_ids)
+                ]
+                hidden_states, block_output, injection, last_layer = self._run_layer_slice(
+                    extra_pairs,
+                    hidden_states,
+                    positions,
+                    input_ids,
+                    query_start_loc,
+                    ngram_context,
+                    None,
+                    aux_hidden_states,
+                    record_aux=(p == T - 1),
+                    block_output=None,
+                    injection=None,
+                    last_layer=None,
+                    m_prev_mix=m_prev_local,
+                    mixers=self.loop_core_mixers,
+                    p_idx=p_idx,
+                    rem_idx=rem_idx,
+                    max_slot=max_slot,
+                    ablate=ablate,
+                )
+                if last_layer is not None and block_output is not None:
+                    hidden_states = last_layer.mlp_hyper_connection.combine(
+                        hidden_states, block_output, injection
+                    )
+                    block_output = None
+                    injection = None
+
+                if topo.is_cross_pp_core and topo.pp_rank < topo.core_last_stage:
+                    torch.ops.vllm.qwen4_exp_loop_pp_handoff(
+                        hidden_states,
+                        self._loop_recv_buf[:1],
+                        OP_SEND_TENSOR,
+                        topo.pp_rank + 1,
+                        "",
+                        [],
+                    )
+
+                if topo.pp_rank == topo.core_last_stage:
+                    if (
+                        cfg.mode == "residual_refine"
+                        and not ablate
+                        and len(self.loop_residual_gates) > 0
+                    ):
+                        rg = self.loop_residual_gates[
+                            clamp_slot(p_idx, len(self.loop_residual_gates), max_slot)
+                        ]
+                        mp = m_prev_local.float()
+                        hidden_states = (mp + rg * (hidden_states.float() - mp)).to(
+                            hidden_states.dtype
+                        )
+                    if cfg.loop_cd_ref == "prev":
+                        h_ref = m_prev_local
+                    if p < T - 1:
+                        m_prev_local = hidden_states
+                    elif not ablate and cfg.loop_cd_omega != 0.0:
+                        hidden_states = apply_loopcd_hidden(
+                            hidden_states,
+                            h_ref,
+                            cfg.loop_cd_omega,
+                            rms_match=cfg.loop_cd_rms_match,
+                            eps=self.config.rms_norm_eps,
+                        )
+
+            if topo.skips_worker_pp_send:
+                return IntermediateTensors({"hidden_states": hidden_states})
+
+        # 3. Coda layers on this rank (reached by core_last_stage and pure-coda stages)
+        coda_pairs = [(lid, self.layers[lid]) for lid in topo.local_coda_ids]
+        hidden_states, block_output, injection, last_layer = self._run_layer_slice(
+            coda_pairs,
+            hidden_states,
+            positions,
+            input_ids,
+            query_start_loc,
+            ngram_context,
+            deepstack_input_embeds if not topo.is_core_stage else None,
+            aux_hidden_states,
+            record_aux=True,
+            block_output=block_output,
+            injection=injection,
+            last_layer=last_layer,
+        )
+
+        if not get_pp_group().is_last_rank:
+            if last_layer is not None and block_output is not None:
+                hidden_states = last_layer.mlp_hyper_connection.combine(
+                    hidden_states, block_output, injection
+                )
+            return IntermediateTensors(
+                {
+                    "hidden_states": hidden_states,
+                    **self.pack_local_aux_hidden_states(aux_hidden_states),
+                }
+            )
+
+        final_mixer = self.hyper_connection_mixer
+        assert final_mixer is not None
+        multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
+            hidden_states, block_output, injection
+        )
+        if self.use_hc_sequence_parallel:
+            if self._mtp_hidden_buffer is not None:
+                hidden_size = self.config.hidden_size
+                packed_hidden_states = torch.cat(
+                    [sample_hidden_states, multi_hidden], dim=-1
+                )
+                packed_hidden_states = sp_all_gather(packed_hidden_states)[
+                    :full_num_tokens
+                ]
+                sample_hidden_states, multi_hidden = packed_hidden_states.split(
+                    [hidden_size, self.config.hc_count * hidden_size], dim=-1
+                )
+                sample_hidden_states = sample_hidden_states.contiguous()
+            else:
+                sample_hidden_states = sp_all_gather(sample_hidden_states)[
+                    :full_num_tokens
+                ]
+        if self._mtp_hidden_buffer is not None:
+            num_tokens = multi_hidden.shape[0]
+            self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+        if self.aux_hidden_state_layers:
+            if self.use_hc_sequence_parallel and aux_hidden_states:
+                hidden_size = self.config.hidden_size
+                packed_aux = sp_all_gather(torch.cat(aux_hidden_states, dim=-1))[
+                    :full_num_tokens
+                ]
+                aux_hidden_states = list(packed_aux.split(hidden_size, dim=-1))
+            return sample_hidden_states, remote_aux + aux_hidden_states
+        return sample_hidden_states
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -709,6 +1385,16 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        if self.loop_cfg is not None and self.loop_cfg.num_passes > 1:
+            return self._forward_looped(
+                input_ids=input_ids,
+                positions=positions,
+                intermediate_tensors=intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+                query_start_loc=query_start_loc,
+                ngram_context=ngram_context,
+                deepstack_input_embeds=deepstack_input_embeds,
+            )
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -1221,6 +1907,16 @@ class Qwen4ExpForCausalLM(
         _maybe_load_qsa_static_kv_scales(self)
         return loaded
 
+    def process_weights_after_loading(self) -> None:
+        self.model.attach_loop_adapters_and_load()
+
+    def reload_loop_adapters(self, ckpt_path: str) -> dict[str, int]:
+        self.model.attach_loop_adapters_and_load()
+        return load_loop_checkpoint(self.model, ckpt_path)
+
+    def set_loop_cd_omega(self, omega: float) -> None:
+        set_loop_cd_omega(self, omega)
+
 
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self) -> Qwen4ExpConfig:
@@ -1440,6 +2136,16 @@ class Qwen4ExpForConditionalGeneration(
         loaded = loader.load_weights(weights, mapper=mapper)
         _maybe_load_qsa_static_kv_scales(self)
         return loaded
+
+    def process_weights_after_loading(self) -> None:
+        self.language_model.model.attach_loop_adapters_and_load()
+
+    def reload_loop_adapters(self, ckpt_path: str) -> dict[str, int]:
+        self.language_model.model.attach_loop_adapters_and_load()
+        return load_loop_checkpoint(self.language_model.model, ckpt_path)
+
+    def set_loop_cd_omega(self, omega: float) -> None:
+        set_loop_cd_omega(self, omega)
 
     @classmethod
     def get_mamba_state_dtype_from_config(

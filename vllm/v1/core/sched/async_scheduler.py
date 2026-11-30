@@ -21,6 +21,13 @@ class AsyncScheduler(Scheduler):
         self.decode_stagger = self.pp_size
         if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
             self.decode_stagger = 1
+        elif self.pp_size > 1 and "Qwen4Exp" in (
+            getattr(self.model_config, "architecture", None) or ""
+        ):
+            from vllm.models.qwen4_exp.nvidia.looped import is_cross_pp_looping_active
+
+            if is_cross_pp_looping_active(self.pp_size):
+                self.decode_stagger = 1
         # Default off.
         self.pp_decode_balance = envs.VLLM_MERLIN_PP_DECODE_BALANCE
         self._pp_decode_logged_rows = 0

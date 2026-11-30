@@ -692,6 +692,330 @@
    "acceptance": "A community 8 x 3090 run on Merlin 3.x (P2P on and off): pool, decode at 4K/131K/262K, needles, smoke."
   },
   {
+   "id": "fn-quad-3090-looped",
+   "title": "4 x RTX 3090 24 GB, TP2xPP2+EP, Looped Qwen4Exp (layers 16..31, T=3)",
+   "status": "untested",
+   "rank": 10,
+   "auto_select": false,
+   "latency": false,
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 4,
+    "vram_gib": 24,
+    "p2p": "on"
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": true,
+    "partition": [
+     25,
+     23
+    ]
+   },
+   "serve": {
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 1024,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 3600000000,
+    "capture_sizes": [
+     1,
+     2,
+     3,
+     4,
+     6,
+     8,
+     12,
+     16,
+     24,
+     32
+    ]
+   },
+   "interconnect": {
+    "modes": {
+     "on": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_LEVEL": "SYS",
+       "NCCL_PROTO": "Simple",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [],
+      "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
+      ],
+      "disable_custom_all_reduce": true
+     }
+    },
+    "default": "on"
+   },
+   "cuda_visible_devices": "0,1,2,3",
+   "warm": 1,
+   "capacity": {
+    "estimate": true,
+    "basis": "Looped Qwen4Exp (layers 16..31 repeated at T=3): reserves extra-pass GDN/QSA KV slots on layers 16..31 across both PP stages.",
+    "pin_gib": 3.35,
+    "kv_blocks": 155,
+    "pool_tokens": 580000,
+    "fit_262k": 2,
+    "fit_131k": 4
+   },
+   "evidence": [
+    "Untested looped profile extending fn-quad-3090 with VLLM_LOOPED_PASSES=3 and piecewise Cross-PP boundaries."
+   ],
+   "notes": [
+    "Requires VLLM_LOOPED_CKPT=<adapter safetensors> or VLLM_LOOPED_ZERO_INIT=1."
+   ],
+   "acceptance": "Gate S1 4-card startup + parity check.",
+   "env": {
+    "VLLM_LOOPED_PASSES": "3"
+   }
+  },
+  {
+   "id": "fn-octo-3090-tp4pp2-looped",
+   "title": "8 x RTX 3090 24 GB, TP4xPP2+EP, Looped Qwen4Exp (layers 16..31, T=3)",
+   "status": "untested",
+   "rank": 11,
+   "auto_select": false,
+   "latency": true,
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 8,
+    "vram_gib": 24,
+    "p2p": "any"
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 2,
+    "ep": true,
+    "partition": [
+     25,
+     23
+    ]
+   },
+   "serve": {
+    "max_num_seqs": 20,
+    "max_num_batched_tokens": 1024,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 11800000000,
+    "capture_sizes": [
+     1,
+     2,
+     3,
+     4,
+     6,
+     8,
+     12,
+     16,
+     24,
+     32,
+     40,
+     48,
+     64,
+     80
+    ]
+   },
+   "interconnect": {
+    "modes": {
+     "on": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_LEVEL": "SYS",
+       "NCCL_PROTO": "Simple",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_DISABLE",
+       "NCCL_ALGO"
+      ],
+      "disable_custom_all_reduce": true
+     },
+     "off": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "NCCL_ALGO": "Ring",
+       "NCCL_PROTO": "LL128"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"
+      ],
+      "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
+      ],
+      "disable_custom_all_reduce": true
+     }
+    },
+    "default": "on"
+   },
+   "cuda_visible_devices": "0,1,2,3,4,5,6,7",
+   "warm": 1,
+   "capacity": {
+    "estimate": true,
+    "basis": "Looped Qwen4Exp (layers 16..31 repeated at T=3) on TP4xPP2 [25, 23].",
+    "pin_gib": 10.99,
+    "kv_blocks": 510,
+    "pool_tokens": 1900000,
+    "fit_262k": 7,
+    "fit_131k": 13
+   },
+   "evidence": [
+    "Untested looped profile extending fn-octo-3090-tp4pp2 with VLLM_LOOPED_PASSES=3 and piecewise Cross-PP boundaries."
+   ],
+   "notes": [
+    "Requires VLLM_LOOPED_CKPT=<adapter safetensors> or VLLM_LOOPED_ZERO_INIT=1."
+   ],
+   "acceptance": "Gate S1 8-card TP4xPP2 startup + cutover verification.",
+   "env": {
+    "VLLM_LOOPED_PASSES": "3"
+   }
+  },
+  {
+   "id": "fn-octo-3090-tp2pp4-looped",
+   "title": "8 x RTX 3090 24 GB, TP2xPP4+EP, Looped Qwen4Exp (layers 16..31, T=3)",
+   "status": "untested",
+   "rank": 12,
+   "auto_select": false,
+   "latency": false,
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 8,
+    "vram_gib": 24,
+    "p2p": "any"
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 4,
+    "ep": true,
+    "partition": [
+     12,
+     12,
+     12,
+     12
+    ]
+   },
+   "serve": {
+    "max_num_seqs": 32,
+    "max_num_batched_tokens": 1024,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 11000000000,
+    "capture_sizes": [
+     1,
+     2,
+     3,
+     4,
+     6,
+     8,
+     12,
+     16,
+     24,
+     32,
+     40,
+     48,
+     64,
+     80,
+     96,
+     112,
+     128
+    ]
+   },
+   "interconnect": {
+    "modes": {
+     "on": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_LEVEL": "SYS",
+       "NCCL_PROTO": "Simple",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_DISABLE",
+       "NCCL_ALGO"
+      ],
+      "disable_custom_all_reduce": true
+     },
+     "off": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "NCCL_ALGO": "Ring",
+       "NCCL_PROTO": "LL128"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"
+      ],
+      "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
+      ],
+      "disable_custom_all_reduce": true
+     }
+    },
+    "default": "on"
+   },
+   "cuda_visible_devices": "0,1,2,3,4,5,6,7",
+   "warm": 1,
+   "capacity": {
+    "estimate": true,
+    "basis": "Looped Qwen4Exp (layers 16..31 on stages 1..2 repeated at T=3) on TP2xPP4 [12, 12, 12, 12].",
+    "pin_gib": 10.24,
+    "kv_blocks": 815,
+    "pool_tokens": 2950000,
+    "fit_262k": 11,
+    "fit_131k": 21
+   },
+   "evidence": [
+    "Untested looped profile extending fn-octo-3090-tp2pp4 with VLLM_LOOPED_PASSES=3 and stage 1<->2 Cross-PP boundaries."
+   ],
+   "notes": [
+    "Requires VLLM_LOOPED_CKPT=<adapter safetensors> or VLLM_LOOPED_ZERO_INIT=1."
+   ],
+   "acceptance": "Gate S1 8-card TP2xPP4 startup + throughput/parity qualification.",
+   "env": {
+    "VLLM_LOOPED_PASSES": "3"
+   }
+  },
+  {
    "id": "fn-2x48g-pp2-sm86",
    "title": "2 x 48 GB sm_86 (RTX A6000 / A40), PP2 x TP1, fp8 KV",
    "status": "untested",

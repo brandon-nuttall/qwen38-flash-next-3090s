@@ -4759,6 +4759,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="the label merlin serve evaluated on these cards (default: the registry row's)")
     ap.add_argument("--p2p-probe", action="store_true",
                     help="serve the P2P-on or no-P2P twin of --profile by the cards' peer access (or P2P=on|off)")
+    ap.add_argument("--looped-ckpt", default=None,
+                    help="Looped Qwen4Exp adapter safetensors path (exports VLLM_LOOPED_CKPT)")
+    ap.add_argument("--looped-passes", type=int, default=None,
+                    help="Looped Qwen4Exp pass count T (exports VLLM_LOOPED_PASSES)")
+    ap.add_argument("--loop-cd-omega", type=float, default=None,
+                    help="LoopCD-Hidden extrapolation strength omega (exports VLLM_LOOP_CD_OMEGA)")
     ap.add_argument("rest", nargs=argparse.REMAINDER, help="[--] <checkpoint-dir> [extra vllm args]")
     a = ap.parse_args(argv)
     rest = a.rest[1:] if a.rest[:1] == ["--"] else a.rest
@@ -4792,6 +4798,23 @@ def main(argv: list[str] | None = None) -> int:
             if model not in ("flash-next", "hy4flash"):
                 raise LaunchError("--ple-store applies to Flash-Next and Hy4 Flash", 2)
             launch_env[PS.STORE_ENV] = a.ple_store
+        if a.looped_ckpt is not None:
+            if model != "flash-next":
+                raise LaunchError("--looped-ckpt applies only to Flash-Next", 2)
+            ckpt_abs = _abs(a.looped_ckpt, os.getcwd())
+            if not os.path.isfile(ckpt_abs):
+                raise LaunchError(f"--looped-ckpt file not found: {ckpt_abs}", 2)
+            launch_env["VLLM_LOOPED_CKPT"] = ckpt_abs
+        if a.looped_passes is not None:
+            if model != "flash-next":
+                raise LaunchError("--looped-passes applies only to Flash-Next", 2)
+            if a.looped_passes < 1:
+                raise LaunchError(f"--looped-passes must be >= 1, got {a.looped_passes}", 2)
+            launch_env["VLLM_LOOPED_PASSES"] = str(a.looped_passes)
+        if a.loop_cd_omega is not None:
+            if model != "flash-next":
+                raise LaunchError("--loop-cd-omega applies only to Flash-Next", 2)
+            launch_env["VLLM_LOOP_CD_OMEGA"] = str(a.loop_cd_omega)
         plan = build(model, profile, ckpt, launch_env, extra, a.kv, a.checkpoint, status=a.status)
         return run(plan)
     except LaunchError as e:

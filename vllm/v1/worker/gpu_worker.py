@@ -1823,6 +1823,13 @@ class Worker(WorkerBase):
             and not get_pp_group().is_last_rank
         )
 
+        from vllm.models.qwen4_exp.nvidia.looped import model_skips_worker_pp_send
+
+        if model_skips_worker_pp_send(self.model_runner.model):
+            if self.use_v2_model_runner and self.model_runner.is_pooling_model:
+                return self.model_runner.pool()  # type: ignore
+            return None
+
         # Non-blocking send of the intermediate tensors. The metadata handle
         # is reaped lazily by the GroupCoordinator; the device handles are
         # waited at the top of the next step.
