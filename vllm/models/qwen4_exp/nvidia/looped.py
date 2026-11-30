@@ -963,6 +963,11 @@ def tie_extra_pass_layer(dst_layer: nn.Module, src_layer: nn.Module) -> None:
         dm.experts.routed_experts = sm.experts.routed_experts
         dm.experts.gate = sm.gate
         dm.experts.shared_expert_gate = sm.shared_expert_gate
+        if (
+            getattr(dm.experts, "_shared_experts", None) is not None
+            and sm.shared_expert is not None
+        ):
+            dm.experts._shared_experts._layer = sm.shared_expert
         # Note: keep dm.experts as its own MoERunner instance so shared_experts
         # runner wrapper holds its own LoRA-wrapped shared_expert reference later.
     else:
@@ -1117,8 +1122,7 @@ def build_and_wrap_layer_loras(
             q_loc = q_full // tp_size
             kv_loc = kv_full // min(tp_size, total_kv_heads)
             # Determine actual QKV output width (without fused indexer_qk_proj if fused)
-            fused_base = getattr(sa.qkv_proj, "qkv_proj", sa.qkv_proj)
-            qkv_local_width = int(getattr(fused_base, "output_size_per_partition", q_loc + 2 * kv_loc))
+            qkv_local_width = q_loc + 2 * kv_loc
             q_spec = make_col_slice_spec(s_q, out_offset=0, tp_rank=tp_rank, tp_size=tp_size)
             k_spec = make_kv_replicated_slice_spec(s_k, out_offset=q_loc, tp_rank=tp_rank, tp_size=tp_size, total_kv_heads=total_kv_heads, head_dim=hd)
             v_spec = make_kv_replicated_slice_spec(s_v, out_offset=q_loc + kv_loc, tp_rank=tp_rank, tp_size=tp_size, total_kv_heads=total_kv_heads, head_dim=hd)
@@ -1157,24 +1161,26 @@ def build_and_wrap_layer_loras(
     se = getattr(mlp, "shared_expert", None)
     se_inter = int(getattr(model_config, "shared_expert_intermediate_size", 0))
     if se is not None and se_inter > 0:
-        # Copy wrapper shell on extra pass so pass-0 shared_expert stays untouched!
-        if is_core and getattr(mlp, "experts", None) is not None and (
-            getattr(mlp.experts, "_shared_experts", None) is not None
-        ):
-            # Build a light clone of se pointing to src's base linears & gate
+        # Clone wrapper shell on extra pass so pass-0 shared_expert stays untouched.
+        if is_core:
             new_se = object.__new__(type(se))
             nn.Module.__init__(new_se)
+            for attr, val in se.__dict__.items():
+                if attr not in new_se.__dict__ and not attr.startswith("_"):
+                    setattr(new_se, attr, val)
             if hasattr(se, "quant_method"):
                 new_se.quant_method = se.quant_method
             new_se.gate_up_proj = se.gate_up_proj
             new_se.act_fn = se.act_fn
             new_se.down_proj = se.down_proj
-            if hasattr(se, "expert_gate"):
+            if hasattr(se, "expert_gate") and se.expert_gate is not None:
                 new_se.expert_gate = se.expert_gate
-            new_se.is_sequence_parallel = getattr(se, "is_sequence_parallel", False)
-            new_se.tp_size = getattr(se, "tp_size", 1)
             mlp.shared_expert = new_se
-            mlp.experts._shared_experts.shared_experts = new_se
+            if (
+                getattr(mlp, "experts", None) is not None
+                and getattr(mlp.experts, "_shared_experts", None) is not None
+            ):
+                mlp.experts._shared_experts._layer = new_se
             se = new_se
 
         replicated_se = int(getattr(se.gate_up_proj, "output_size_per_partition", se_inter * 2)) >= se_inter * 2
@@ -1242,6 +1248,7 @@ def build_and_wrap_layer_loras(
         if hasattr(mlp, "experts"):
             mlp.experts.gate = w_gate
             mlp.experts._fse_fuse_gate = False
+            mlp.experts._combined_gate_weight = None
         wrappers.append(w_gate)
 
     return wrappers

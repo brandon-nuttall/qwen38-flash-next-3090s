@@ -804,7 +804,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             self.register_buffer(
                 "_loop_recv_buf",
                 torch.empty(
-                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    vllm_config.scheduler_config.max_num_batched_tokens + 64,
                     config.hidden_size * config.hc_count,
                     dtype=vllm_config.model_config.dtype,
                 ),
