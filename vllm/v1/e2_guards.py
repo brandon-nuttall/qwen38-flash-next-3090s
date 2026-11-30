@@ -115,14 +115,35 @@ def _profile(
     )
 
 
+def _cross_pp_loop_active(vllm_config) -> bool:
+    """True when Cross-PP Looped Qwen4Exp requires PIECEWISE graph boundaries."""
+    model_config = getattr(vllm_config, "model_config", None)
+    architectures = list(getattr(model_config, "architectures", None) or [])
+    if not any("Qwen4Exp" in arch for arch in architectures):
+        return False
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    pp_size = (
+        getattr(parallel_config, "pipeline_parallel_size", 1)
+        if parallel_config is not None
+        else 1
+    )
+    if pp_size <= 1:
+        return False
+    from vllm.models.qwen4_exp.nvidia.looped import is_cross_pp_looping_active
+
+    return is_cross_pp_looping_active(pp_size)
+
+
 def assert_graph_profile_is_executable(vllm_config, *, role: str = "target") -> None:
-    """Require the qualified profile: VLLM_COMPILE + FULL_AND_PIECEWISE.
+    """Require the qualified profile: VLLM_COMPILE + FULL_AND_PIECEWISE (or PIECEWISE under Cross-PP Looped).
 
     ``role`` is ``"target"`` or ``"draft"``; both are checked, because
     ``Qwen4ExpMTP`` builds ``Qwen4ExpMultiTokenPredictor`` rather than
     ``Qwen4ExpForCausalLM``, from a config rebuilt in ``mtp.py``.
     """
     architectures, mode, cudagraph_mode, splitting_ops = _profile(vllm_config, role)
+    cross_pp_loop = _cross_pp_loop_active(vllm_config)
+    required_cg = "PIECEWISE" if cross_pp_loop else REQUIRED_CUDAGRAPH_MODE_NAME
     detail = (
         f"architectures={architectures} breakable={os.environ.get(BREAKABLE_ENV)} "
         f"compilation_mode={_name(mode)} cudagraph_mode={_name(cudagraph_mode)}"
@@ -142,7 +163,7 @@ def assert_graph_profile_is_executable(vllm_config, *, role: str = "target") -> 
         raise RuntimeError(
             f"e2-guard[{role}]: {BREAKABLE_ENV} resolved ON ({detail}). The "
             "qualified profile is breakable-off VLLM_COMPILE + "
-            f"FULL_AND_PIECEWISE. Export {BREAKABLE_ENV}=0."
+            f"{required_cg}. Export {BREAKABLE_ENV}=0."
         )
 
     if raw_breakable != PRODUCTION_BREAKABLE_PIN:
@@ -156,13 +177,13 @@ def assert_graph_profile_is_executable(vllm_config, *, role: str = "target") -> 
     # 3. The profile itself: mode AND cudagraph mode, by name.
     if (
         _name(mode) != REQUIRED_COMPILATION_MODE_NAME
-        or _name(cudagraph_mode) != REQUIRED_CUDAGRAPH_MODE_NAME
+        or _name(cudagraph_mode) != required_cg
     ):
         raise RuntimeError(
             f"e2-guard[{role}]: resolved compilation_mode={_name(mode)} "
             f"cudagraph_mode={_name(cudagraph_mode)}; the qualified profile is "
             f"compilation_mode={REQUIRED_COMPILATION_MODE_NAME} "
-            f"cudagraph_mode={REQUIRED_CUDAGRAPH_MODE_NAME} (compile-profile guard). Check "
+            f"cudagraph_mode={required_cg} (compile-profile guard). Check "
             "-O / --compilation-config / --enforce-eager / TORCH_COMPILE_DISABLE."
         )
 
@@ -172,7 +193,10 @@ def assert_graph_profile_is_executable(vllm_config, *, role: str = "target") -> 
             f"e2-guard[{role}]: compilation_config.splitting_ops is unresolved; "
             "cannot confirm the Qwen4Exp graph breaks."
         )
-    missing = [op for op in REQUIRED_SPLITTING_OPS if op not in splitting_ops]
+    required_ops = REQUIRED_SPLITTING_OPS
+    if cross_pp_loop:
+        required_ops = (*REQUIRED_SPLITTING_OPS, "vllm::qwen4_exp_loop_pp_handoff")
+    missing = [op for op in required_ops if op not in splitting_ops]
     if missing:
         raise RuntimeError(
             f"e2-guard[{role}]: splitting_ops is missing {missing}. Each of "
@@ -188,7 +212,7 @@ def assert_graph_profile_is_executable(vllm_config, *, role: str = "target") -> 
         architectures,
         _name(mode),
         _name(cudagraph_mode),
-        len(REQUIRED_SPLITTING_OPS),
+        len(required_ops),
     )
 
 
@@ -275,14 +299,25 @@ def assert_resolved_cudagraph_modes(
         if not found:
             observed["draft"] = f"<unrecognised speculator {type(speculator).__name__}>"
 
+    expected_modes = (
+        {
+            "target": "PIECEWISE",
+            "draft.prefill_cudagraph_manager": "PIECEWISE",
+            "draft.decode_cudagraph_manager": "NONE",
+            "draft.cudagraph_manager": "NONE",
+            "draft.query_cudagraph_manager": "NONE",
+        }
+        if _cross_pp_loop_active(vllm_config)
+        else EXPECTED_RESOLVED_MODES
+    )
     detail = " ".join(f"{key}={value}" for key, value in observed.items())
     wrong = {
         key: value
         for key, value in observed.items()
-        if EXPECTED_RESOLVED_MODES.get(key) != value
+        if expected_modes.get(key) != value
     }
     if wrong:
-        expected = {key: EXPECTED_RESOLVED_MODES.get(key, "<none>") for key in wrong}
+        expected = {key: expected_modes.get(key, "<none>") for key in wrong}
         raise RuntimeError(
             f"e2-guard[runtime]: resolved cudagraph modes {wrong} differ from "
             f"the qualified profile {expected} ({detail}). The V2 runner's "
