@@ -1484,30 +1484,40 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_buffers = self.input_buffers
                     if self.pcp_manager is not None:
                         input_buffers = self.pcp_manager.input_buffers
-                    self.cudagraph_manager.capture(
-                        self.model,
-                        self.model_state,
-                        input_buffers,
-                        self.intermediate_tensors,
-                        self.block_tables,
-                        self.attn_groups,
-                        self.kv_cache_config,
-                        pcp_manager=self.pcp_manager,
-                        has_lora=self.lora_config is not None,
-                        use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
-                        lora_capture_hook=create_lora_capture_hook(
-                            self.lora_config, self
-                        ),
+                    from vllm.models.qwen4_exp.nvidia.looped import (
+                        get_loop_dummy_run,
+                        set_loop_dummy_run,
                     )
-                    self.model_state.capture_inner_cudagraphs(
-                        input_buffers,
-                        self.block_tables,
-                        self.attn_groups,
-                        self.kv_cache_config,
-                    )
-                    if self.speculator is not None:
-                        with use_workspace_lane(self._draft_workspace_lane):
-                            self.speculator.capture()
+
+                    prev_loop_dummy = get_loop_dummy_run()
+                    set_loop_dummy_run(True)
+                    try:
+                        self.cudagraph_manager.capture(
+                            self.model,
+                            self.model_state,
+                            input_buffers,
+                            self.intermediate_tensors,
+                            self.block_tables,
+                            self.attn_groups,
+                            self.kv_cache_config,
+                            pcp_manager=self.pcp_manager,
+                            has_lora=self.lora_config is not None,
+                            use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
+                            lora_capture_hook=create_lora_capture_hook(
+                                self.lora_config, self
+                            ),
+                        )
+                        self.model_state.capture_inner_cudagraphs(
+                            input_buffers,
+                            self.block_tables,
+                            self.attn_groups,
+                            self.kv_cache_config,
+                        )
+                        if self.speculator is not None:
+                            with use_workspace_lane(self._draft_workspace_lane):
+                                self.speculator.capture()
+                    finally:
+                        set_loop_dummy_run(prev_loop_dummy)
                     if self.adaptive_verification is not None and not profile_only:
                         with self.step_timing.collect() as timings:
                             for batch in self.adaptive_verification.batches_to_profile(
