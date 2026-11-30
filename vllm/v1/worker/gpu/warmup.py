@@ -374,6 +374,10 @@ def _warmup_kernels(
 
     # Disable KV connector for warmup run.
     model_runner.kv_connector.set_disabled(True)
+    sync_each_step = (
+        model_runner.vllm_config.parallel_config.pipeline_parallel_size > 1
+        and model_runner.vllm_config.max_concurrent_batches == 1
+    )
     with startup_warmup_phase(model_runner.vllm_config, "scheduler_prefill"):
         worker_execute_model(prefill_output)
 
@@ -396,6 +400,8 @@ def _warmup_kernels(
             )
 
         worker_sample_tokens(grammar_output)
+        if sync_each_step:
+            torch.accelerator.synchronize()
 
         # Per-request state carried across the decode steps.
         req_computed = [prompt_len] * num_reqs
@@ -444,6 +450,8 @@ def _warmup_kernels(
             ):
                 worker_execute_model(decode_output)
                 worker_sample_tokens(None)
+                if sync_each_step:
+                    torch.accelerator.synchronize()
 
             for i, use_spec in zip(indices, spec_flags):
                 req_computed[i] += decode_query_len if use_spec else 1

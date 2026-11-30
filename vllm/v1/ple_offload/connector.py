@@ -173,8 +173,13 @@ class PleOffloadConnector:
         self._pinned_input_buffers: list[torch.Tensor] = []
         self._mapped_host_buffers: list[torch.Tensor] = []
         self._after_dummy = True
+        pp_size = int(vllm_config.parallel_config.pipeline_parallel_size)
+        ple_queue_depth = max(
+            vllm_config.max_concurrent_batches,
+            (pp_size + 2) if pp_size > 1 else 2,
+        )
         self._request_queue: queue.Queue[_PendingPleOffloadRequest | None] = (
-            queue.Queue(maxsize=vllm_config.max_concurrent_batches)
+            queue.Queue(maxsize=ple_queue_depth)
         )
         self._dropped_events: list[torch.cuda.Event] = []
         self._request_thread: threading.Thread | None = None
@@ -197,10 +202,8 @@ class PleOffloadConnector:
 
             if self.tp_rank == 0:
                 with torch.accelerator.device_index(self.device.index):
-                    self._d2h_event_pool = queue.Queue(
-                        maxsize=vllm_config.max_concurrent_batches
-                    )
-                    for _ in range(vllm_config.max_concurrent_batches):
+                    self._d2h_event_pool = queue.Queue(maxsize=ple_queue_depth)
+                    for _ in range(ple_queue_depth):
                         self._d2h_event_pool.put_nowait(torch.cuda.Event())
                 self._start_request_thread(ipc_addr)
         except Exception:
