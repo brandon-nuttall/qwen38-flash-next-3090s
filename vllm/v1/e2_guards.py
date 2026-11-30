@@ -127,11 +127,19 @@ def _cross_pp_loop_active(vllm_config) -> bool:
         if parallel_config is not None
         else 1
     )
-    if pp_size <= 1:
-        return False
-    from vllm.models.qwen4_exp.nvidia.looped import is_cross_pp_looping_active
+    from vllm.models.qwen4_exp.nvidia.looped import (
+        LOOP_PP_HANDOFF_OP_NAME,
+        is_cross_pp_looping_active,
+        is_looped_qwen4exp_enabled,
+    )
 
-    return is_cross_pp_looping_active(pp_size)
+    if pp_size > 1:
+        return is_cross_pp_looping_active(pp_size)
+    # PleOffloadWorker builds a dummy PP=1 construction_config that preserves
+    # the parent engine's compilation_config (with LOOP_PP_HANDOFF_OP_NAME).
+    comp = getattr(vllm_config, "compilation_config", None)
+    splitting_ops = getattr(comp, "splitting_ops", None) or ()
+    return is_looped_qwen4exp_enabled() and LOOP_PP_HANDOFF_OP_NAME in splitting_ops
 
 
 def assert_graph_profile_is_executable(vllm_config, *, role: str = "target") -> None:
