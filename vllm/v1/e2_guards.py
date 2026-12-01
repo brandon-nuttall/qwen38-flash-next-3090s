@@ -310,17 +310,7 @@ def assert_resolved_cudagraph_modes(
         if not found:
             observed["draft"] = f"<unrecognised speculator {type(speculator).__name__}>"
 
-    expected_modes = (
-        {
-            "target": "PIECEWISE",
-            "draft.prefill_cudagraph_manager": "PIECEWISE",
-            "draft.decode_cudagraph_manager": "NONE",
-            "draft.cudagraph_manager": "NONE",
-            "draft.query_cudagraph_manager": "NONE",
-        }
-        if _cross_pp_loop_active(vllm_config)
-        else EXPECTED_RESOLVED_MODES
-    )
+    expected_modes = EXPECTED_RESOLVED_MODES
     detail = " ".join(f"{key}={value}" for key, value in observed.items())
     wrong = {
         key: value

@@ -1555,33 +1555,9 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             # Expand only the local token rows when SP is enabled.
             hidden_states = hidden_states.repeat(1, self.config.hc_count)
         else:
-            if self.loop_receives_pass0_static_p2p:
-                full_num_tokens = positions.shape[-1]
-                tp_size = get_tensor_model_parallel_world_size()
-                n_tok_local = (
-                    (full_num_tokens + tp_size - 1) // tp_size
-                    if self.use_hc_sequence_parallel
-                    else full_num_tokens
-                )
-                recv_view = self._loop_recv_buf[:n_tok_local]
-                fallback_src = (
-                    intermediate_tensors["hidden_states"][:n_tok_local]
-                    if intermediate_tensors is not None
-                    else recv_view
-                )
-                torch.ops.vllm.qwen4_exp_loop_pp_handoff(
-                    fallback_src,
-                    recv_view,
-                    OP_RECV_TENSOR,
-                    topo.pp_rank - 1,
-                    "",
-                    [],
-                )
-                hidden_states = recv_view
-            else:
-                if intermediate_tensors is None:
-                    raise ValueError("pipeline stage requires intermediate tensors")
-                hidden_states = intermediate_tensors["hidden_states"]
+            if intermediate_tensors is None:
+                raise ValueError("pipeline stage requires intermediate tensors")
+            hidden_states = intermediate_tensors["hidden_states"]
 
         full_num_tokens = positions.shape[-1]
         # Taps from earlier PP stages, then this stage's (DFlash2 only).
