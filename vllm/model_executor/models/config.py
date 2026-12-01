@@ -1170,9 +1170,13 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
             )
         from vllm.models.qwen4_exp.nvidia.looped import is_cross_pp_looping_active
 
-        if is_cross_pp_looping_active(parallel_config.pipeline_parallel_size):
-            from vllm.config.compilation import CUDAGraphMode
-
+        num_layers = getattr(
+            vllm_config.model_config.hf_text_config, "num_hidden_layers", 48
+        )
+        if is_cross_pp_looping_active(
+            parallel_config.pipeline_parallel_size,
+            num_hidden_layers=num_layers,
+        ):
             if vllm_config.scheduler_config.async_scheduling:
                 logger.info(
                     "Qwen4Exp Looped Cross-PP active (PP=%d): disabling "
@@ -1180,21 +1184,12 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                     parallel_config.pipeline_parallel_size,
                 )
                 vllm_config.scheduler_config.async_scheduling = False
-            cg = vllm_config.compilation_config.cudagraph_mode
-            if cg in (
-                CUDAGraphMode.FULL,
-                CUDAGraphMode.FULL_AND_PIECEWISE,
-                CUDAGraphMode.FULL_DECODE_ONLY,
-            ):
-                logger.info(
-                    "Qwen4Exp Looped Cross-PP active (PP=%d): downgrading "
-                    "cudagraph_mode %s -> PIECEWISE at loop PP boundaries.",
-                    parallel_config.pipeline_parallel_size,
-                    cg,
-                )
-                vllm_config.compilation_config.cudagraph_mode = (
-                    CUDAGraphMode.PIECEWISE
-                )
+            logger.info(
+                "Qwen4Exp Looped Cross-PP active (PP=%d): preserving "
+                "cudagraph_mode=%s via LoopSegmentedCUDAGraph.",
+                parallel_config.pipeline_parallel_size,
+                vllm_config.compilation_config.cudagraph_mode,
+            )
 
 
 class Qwen4ExpForCausalLMConfig(Qwen4ExpForConditionalGenerationConfig):

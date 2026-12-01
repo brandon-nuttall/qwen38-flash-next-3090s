@@ -114,7 +114,7 @@ from .looped import (
     FlashLoopRuntimeConfig,
     HCPreFoldedCrossPassMixer,
     HCPreFoldedWorkspaceEntry,
-    apply_loopcd_hidden,
+    apply_loopcd_hidden_masked,
     build_and_wrap_layer_loras,
     clamp_slot,
     compute_loop_pp_topology,
@@ -708,6 +708,8 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         self.loop_cfg = FlashLoopRuntimeConfig.from_env()
         self.loop_topology = None
         self.loop_skips_worker_pp_send = False
+        self.loop_uses_static_pass0_p2p = False
+        self.loop_receives_pass0_static_p2p = False
         self.loop_workspace_entry: HCPreFoldedWorkspaceEntry | None = None
         self.loop_core_mixers = nn.ModuleList()
         self.loop_pass_layers = nn.ModuleList()
@@ -745,6 +747,21 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                     num_passes=self.loop_cfg.num_passes,
                 )
                 self.loop_skips_worker_pp_send = self.loop_topology.skips_worker_pp_send
+                spec_cfg = vllm_config.speculative_config
+                spec_method = (
+                    getattr(spec_cfg, "method", None)
+                    if spec_cfg is not None
+                    else None
+                )
+                self.loop_uses_static_pass0_p2p = bool(
+                    self.loop_topology.is_cross_pp_core
+                    and spec_method not in ("dflash", "eagle3")
+                )
+                self.loop_receives_pass0_static_p2p = bool(
+                    self.loop_uses_static_pass0_p2p
+                    and self.loop_topology.is_core_stage
+                    and self.loop_topology.pp_rank > self.loop_topology.core_first_stage
+                )
                 for extra_idx in range(self.loop_cfg.num_passes - 1):
                     tag = extra_pass_tag(extra_idx)
                     pass_prefix = (
@@ -797,21 +814,71 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                         for _ in range(self.loop_cfg.max_passes - 1)
                     ])
 
+        max_loop_tok = vllm_config.scheduler_config.max_num_batched_tokens + 64
+        hc_width = config.hidden_size * config.hc_count
+        loop_dtype = vllm_config.model_config.dtype
         if (
             self.loop_topology is not None
             and self.loop_topology.needs_loop_comm
         ):
             self.register_buffer(
                 "_loop_recv_buf",
-                torch.empty(
-                    vllm_config.scheduler_config.max_num_batched_tokens + 64,
-                    config.hidden_size * config.hc_count,
-                    dtype=vllm_config.model_config.dtype,
-                ),
+                torch.empty(max_loop_tok, hc_width, dtype=loop_dtype),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_loop_send_buf",
+                torch.empty(max_loop_tok, hc_width, dtype=loop_dtype),
                 persistent=False,
             )
         else:
             self.register_buffer("_loop_recv_buf", None, persistent=False)
+            self.register_buffer("_loop_send_buf", None, persistent=False)
+        if (
+            self.loop_topology is not None
+            and self.loop_topology.is_core_stage
+            and self.loop_cfg is not None
+            and self.loop_cfg.num_passes > 1
+        ):
+            self.register_buffer(
+                "_loop_mprev_buf",
+                torch.empty(max_loop_tok, hc_width, dtype=loop_dtype),
+                persistent=False,
+            )
+        else:
+            self.register_buffer("_loop_mprev_buf", None, persistent=False)
+        if (
+            self.loop_topology is not None
+            and self.loop_topology.pp_rank == self.loop_topology.core_first_stage
+            and self.loop_cfg is not None
+            and self.loop_cfg.num_passes > 1
+        ):
+            self.register_buffer(
+                "_loop_anchor_buf",
+                torch.empty(max_loop_tok, hc_width, dtype=loop_dtype),
+                persistent=False,
+            )
+        else:
+            self.register_buffer("_loop_anchor_buf", None, persistent=False)
+        if (
+            self.loop_topology is not None
+            and self.loop_topology.pp_rank == self.loop_topology.core_last_stage
+            and self.loop_cfg is not None
+            and self.loop_cfg.num_passes > 1
+        ):
+            self.register_buffer(
+                "_loop_href_buf",
+                torch.empty(max_loop_tok, hc_width, dtype=loop_dtype),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_loop_cd_omega_buf",
+                torch.zeros(max_loop_tok, dtype=torch.float32),
+                persistent=False,
+            )
+        else:
+            self.register_buffer("_loop_href_buf", None, persistent=False)
+            self.register_buffer("_loop_cd_omega_buf", None, persistent=False)
         self.is_fused_shared_expert_enabled = is_model_fused_shared_expert_compatible(
             self.layers,
             Qwen4ExpSparseMoeBlock,
@@ -914,9 +981,20 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             self.loop_residual_gates.to(target_dev)
         if self._loop_recv_buf is not None:
             self._loop_recv_buf = self._loop_recv_buf.to(target_dev)
+        if self._loop_send_buf is not None:
+            self._loop_send_buf = self._loop_send_buf.to(target_dev)
+        if self._loop_mprev_buf is not None:
+            self._loop_mprev_buf = self._loop_mprev_buf.to(target_dev)
+        if self._loop_anchor_buf is not None:
+            self._loop_anchor_buf = self._loop_anchor_buf.to(target_dev)
+        if self._loop_href_buf is not None:
+            self._loop_href_buf = self._loop_href_buf.to(target_dev)
+        if self._loop_cd_omega_buf is not None:
+            self._loop_cd_omega_buf = self._loop_cd_omega_buf.to(target_dev)
 
         tp_rank = get_tensor_model_parallel_rank()
         tp_size = get_tensor_model_parallel_world_size()
+        compute_dtype = self._loop_vllm_config.model_config.dtype
 
         for extra_idx, pass_modules in enumerate(self.loop_pass_layers):
             p_idx = extra_idx
@@ -933,6 +1011,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                     rem_idx=rem_idx,
                     tp_rank=tp_rank,
                     tp_size=tp_size,
+                    compute_dtype=compute_dtype,
                 )
                 self._loop_lora_wrappers.extend(wrappers)
 
@@ -951,6 +1030,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 rem_idx=None,
                 tp_rank=tp_rank,
                 tp_size=tp_size,
+                compute_dtype=compute_dtype,
             )
             self._loop_lora_wrappers.extend(wrappers)
 
@@ -963,6 +1043,17 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             load_loop_checkpoint(self, cfg.ckpt_path)
         else:
             zero_loop_adapters(self)
+
+        # Pre-populate folded gate tensors on target_dev before CUDA graph capture
+        # so live /collective_rpc hot-swaps overwrite existing device buffers in place.
+        max_slot = cfg.max_trained_slot
+        for p in range(1, cfg.num_passes):
+            p_idx = p - 1
+            rem_idx = (cfg.num_passes - 1) - p
+            if self.loop_workspace_entry is not None:
+                self.loop_workspace_entry.pre_fold(p_idx, rem_idx, max_slot)
+            for mixer in self.loop_core_mixers:
+                mixer.pre_fold(p_idx, rem_idx, max_slot)
 
         for w in self._loop_lora_wrappers:
             w.set_ablate(bool(cfg.ablate))
@@ -1085,9 +1176,33 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 hidden_states = sp_shard(hidden_states)
             hidden_states = hidden_states.repeat(1, self.config.hc_count)
         else:
-            if intermediate_tensors is None:
-                raise ValueError("pipeline stage requires intermediate tensors")
-            hidden_states = intermediate_tensors["hidden_states"]
+            if self.loop_receives_pass0_static_p2p:
+                full_num_tokens = positions.shape[-1]
+                tp_size = get_tensor_model_parallel_world_size()
+                n_tok_local = (
+                    (full_num_tokens + tp_size - 1) // tp_size
+                    if self.use_hc_sequence_parallel
+                    else full_num_tokens
+                )
+                recv_view = self._loop_recv_buf[:n_tok_local]
+                fallback_src = (
+                    intermediate_tensors["hidden_states"][:n_tok_local]
+                    if intermediate_tensors is not None
+                    else recv_view
+                )
+                torch.ops.vllm.qwen4_exp_loop_pp_handoff(
+                    fallback_src,
+                    recv_view,
+                    OP_RECV_TENSOR,
+                    topo.pp_rank - 1,
+                    "",
+                    [],
+                )
+                hidden_states = recv_view
+            else:
+                if intermediate_tensors is None:
+                    raise ValueError("pipeline stage requires intermediate tensors")
+                hidden_states = intermediate_tensors["hidden_states"]
 
         full_num_tokens = positions.shape[-1]
         n_tok = hidden_states.shape[0]
@@ -1140,7 +1255,8 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                     )
                     block_output = None
                     injection = None
-                anchor = hidden_states
+                self._loop_anchor_buf[:n_tok].copy_(hidden_states)
+                anchor = self._loop_anchor_buf[:n_tok]
 
             core_pass0_pairs = [(lid, self.layers[lid]) for lid in topo.local_core_ids]
             hidden_states, block_output, injection, last_layer = self._run_layer_slice(
@@ -1164,22 +1280,39 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 block_output = None
                 injection = None
 
-            m_prev_local = hidden_states
-            h_ref = hidden_states
+            self._loop_mprev_buf[:n_tok].copy_(hidden_states)
+            m_prev_local = self._loop_mprev_buf[:n_tok]
+            if topo.pp_rank == topo.core_last_stage:
+                self._loop_href_buf[:n_tok].copy_(m_prev_local)
+                h_ref = self._loop_href_buf[:n_tok]
+            else:
+                h_ref = m_prev_local
 
             if topo.is_cross_pp_core and topo.pp_rank < topo.core_last_stage:
-                packed_aux = self.pack_local_aux_hidden_states(aux_hidden_states)
-                aux_keys = sorted(packed_aux.keys())
-                aux_tensors = [packed_aux[k] for k in aux_keys]
-                dummy_recv = self._loop_recv_buf[:1]
-                torch.ops.vllm.qwen4_exp_loop_pp_handoff(
-                    hidden_states,
-                    dummy_recv,
-                    OP_SEND_PASS0,
-                    topo.pp_rank + 1,
-                    ",".join(aux_keys),
-                    aux_tensors,
-                )
+                if self.loop_uses_static_pass0_p2p and not self.aux_hidden_state_layers:
+                    send_view = self._loop_send_buf[:n_tok]
+                    send_view.copy_(hidden_states)
+                    torch.ops.vllm.qwen4_exp_loop_pp_handoff(
+                        send_view,
+                        self._loop_recv_buf[:1],
+                        OP_SEND_TENSOR,
+                        topo.pp_rank + 1,
+                        "",
+                        [],
+                    )
+                else:
+                    packed_aux = self.pack_local_aux_hidden_states(aux_hidden_states)
+                    aux_keys = sorted(packed_aux.keys())
+                    aux_tensors = [packed_aux[k] for k in aux_keys]
+                    dummy_recv = self._loop_recv_buf[:1]
+                    torch.ops.vllm.qwen4_exp_loop_pp_handoff(
+                        hidden_states,
+                        dummy_recv,
+                        OP_SEND_PASS0,
+                        topo.pp_rank + 1,
+                        ",".join(aux_keys),
+                        aux_tensors,
+                    )
 
             # Extra passes p = 1..T-1
             for p in range(1, T):
@@ -1187,11 +1320,11 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 rem_idx = (T - 1) - p
 
                 if topo.is_cross_pp_core:
-                    recv_view = self._loop_recv_buf[:n_tok]
+                    mprev_view = self._loop_mprev_buf[:n_tok]
                     if topo.pp_rank == topo.core_last_stage:
                         torch.ops.vllm.qwen4_exp_loop_pp_handoff(
                             m_prev_local,
-                            recv_view,
+                            self._loop_recv_buf[:1],
                             OP_SEND_TENSOR,
                             topo.core_first_stage,
                             "",
@@ -1200,7 +1333,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                         for mid in range(topo.core_first_stage + 1, topo.core_last_stage):
                             torch.ops.vllm.qwen4_exp_loop_pp_handoff(
                                 m_prev_local,
-                                recv_view,
+                                self._loop_recv_buf[:1],
                                 OP_SEND_TENSOR,
                                 mid,
                                 "",
@@ -1208,14 +1341,14 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                             )
                     else:
                         torch.ops.vllm.qwen4_exp_loop_pp_handoff(
-                            anchor,
-                            recv_view,
+                            mprev_view,
+                            mprev_view,
                             OP_RECV_TENSOR,
                             topo.core_last_stage,
                             "",
                             [],
                         )
-                        m_prev_local = recv_view.clone()
+                        m_prev_local = mprev_view
 
                 if topo.pp_rank == topo.core_first_stage:
                     if ablate or cfg.mode == "anchor_reset":
@@ -1273,8 +1406,10 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                     injection = None
 
                 if topo.is_cross_pp_core and topo.pp_rank < topo.core_last_stage:
+                    send_view = self._loop_send_buf[:n_tok]
+                    send_view.copy_(hidden_states)
                     torch.ops.vllm.qwen4_exp_loop_pp_handoff(
-                        hidden_states,
+                        send_view,
                         self._loop_recv_buf[:1],
                         OP_SEND_TENSOR,
                         topo.pp_rank + 1,
@@ -1296,20 +1431,24 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                             hidden_states.dtype
                         )
                     if cfg.loop_cd_ref == "prev":
-                        h_ref = m_prev_local
+                        self._loop_href_buf[:n_tok].copy_(m_prev_local)
                     if p < T - 1:
-                        m_prev_local = hidden_states
-                    elif not ablate and cfg.loop_cd_omega != 0.0:
-                        hidden_states = apply_loopcd_hidden(
+                        self._loop_mprev_buf[:n_tok].copy_(hidden_states)
+                    elif not ablate and self._loop_cd_omega_buf is not None:
+                        omega_tok = self._loop_cd_omega_buf[:full_num_tokens]
+                        if self.use_hc_sequence_parallel:
+                            omega_tok = sp_shard(omega_tok)
+                        hidden_states = apply_loopcd_hidden_masked(
                             hidden_states,
                             h_ref,
-                            cfg.loop_cd_omega,
+                            omega_tok,
                             rms_match=cfg.loop_cd_rms_match,
                             eps=self.config.rms_norm_eps,
                         )
 
             if topo.skips_worker_pp_send:
-                return IntermediateTensors({"hidden_states": hidden_states})
+                out_view = self._loop_send_buf[:n_tok] if self._loop_send_buf is not None else hidden_states
+                return IntermediateTensors({"hidden_states": out_view})
 
         # 3. Coda layers on this rank (reached by core_last_stage and pure-coda stages)
         coda_pairs = [(lid, self.layers[lid]) for lid in topo.local_coda_ids]
@@ -1416,9 +1555,33 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             # Expand only the local token rows when SP is enabled.
             hidden_states = hidden_states.repeat(1, self.config.hc_count)
         else:
-            if intermediate_tensors is None:
-                raise ValueError("pipeline stage requires intermediate tensors")
-            hidden_states = intermediate_tensors["hidden_states"]
+            if self.loop_receives_pass0_static_p2p:
+                full_num_tokens = positions.shape[-1]
+                tp_size = get_tensor_model_parallel_world_size()
+                n_tok_local = (
+                    (full_num_tokens + tp_size - 1) // tp_size
+                    if self.use_hc_sequence_parallel
+                    else full_num_tokens
+                )
+                recv_view = self._loop_recv_buf[:n_tok_local]
+                fallback_src = (
+                    intermediate_tensors["hidden_states"][:n_tok_local]
+                    if intermediate_tensors is not None
+                    else recv_view
+                )
+                torch.ops.vllm.qwen4_exp_loop_pp_handoff(
+                    fallback_src,
+                    recv_view,
+                    OP_RECV_TENSOR,
+                    topo.pp_rank - 1,
+                    "",
+                    [],
+                )
+                hidden_states = recv_view
+            else:
+                if intermediate_tensors is None:
+                    raise ValueError("pipeline stage requires intermediate tensors")
+                hidden_states = intermediate_tensors["hidden_states"]
 
         full_num_tokens = positions.shape[-1]
         # Taps from earlier PP stages, then this stage's (DFlash2 only).

@@ -4765,6 +4765,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="Looped Qwen4Exp pass count T (exports VLLM_LOOPED_PASSES)")
     ap.add_argument("--loop-cd-omega", type=float, default=None,
                     help="LoopCD-Hidden extrapolation strength omega (exports VLLM_LOOP_CD_OMEGA)")
+    ap.add_argument("--looped-mtp-ckpt", default=None,
+                    help="Looped Qwen4Exp calibrated MTP safetensors path (exports VLLM_LOOPED_MTP_CKPT)")
     ap.add_argument("rest", nargs=argparse.REMAINDER, help="[--] <checkpoint-dir> [extra vllm args]")
     a = ap.parse_args(argv)
     rest = a.rest[1:] if a.rest[:1] == ["--"] else a.rest
@@ -4815,6 +4817,13 @@ def main(argv: list[str] | None = None) -> int:
             if model != "flash-next":
                 raise LaunchError("--loop-cd-omega applies only to Flash-Next", 2)
             launch_env["VLLM_LOOP_CD_OMEGA"] = str(a.loop_cd_omega)
+        if a.looped_mtp_ckpt is not None:
+            if model != "flash-next":
+                raise LaunchError("--looped-mtp-ckpt applies only to Flash-Next", 2)
+            mtp_abs = _abs(a.looped_mtp_ckpt, os.getcwd())
+            if not os.path.isfile(mtp_abs):
+                raise LaunchError(f"--looped-mtp-ckpt file not found: {mtp_abs}", 2)
+            launch_env["VLLM_LOOPED_MTP_CKPT"] = mtp_abs
         plan = build(model, profile, ckpt, launch_env, extra, a.kv, a.checkpoint, status=a.status)
         return run(plan)
     except LaunchError as e:

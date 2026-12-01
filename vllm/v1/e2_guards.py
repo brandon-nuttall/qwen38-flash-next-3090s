@@ -134,7 +134,10 @@ def _cross_pp_loop_active(vllm_config) -> bool:
     )
 
     if pp_size > 1:
-        return is_cross_pp_looping_active(pp_size)
+        num_layers = getattr(
+            getattr(model_config, "hf_text_config", None), "num_hidden_layers", 48
+        )
+        return is_cross_pp_looping_active(pp_size, num_hidden_layers=num_layers)
     # PleOffloadWorker builds a dummy PP=1 construction_config that preserves
     # the parent engine's compilation_config (with LOOP_PP_HANDOFF_OP_NAME).
     comp = getattr(vllm_config, "compilation_config", None)
@@ -143,7 +146,7 @@ def _cross_pp_loop_active(vllm_config) -> bool:
 
 
 def assert_graph_profile_is_executable(vllm_config, *, role: str = "target") -> None:
-    """Require the qualified profile: VLLM_COMPILE + FULL_AND_PIECEWISE (or PIECEWISE under Cross-PP Looped).
+    """Require the qualified profile: VLLM_COMPILE + FULL_AND_PIECEWISE.
 
     ``role`` is ``"target"`` or ``"draft"``; both are checked, because
     ``Qwen4ExpMTP`` builds ``Qwen4ExpMultiTokenPredictor`` rather than
@@ -151,7 +154,7 @@ def assert_graph_profile_is_executable(vllm_config, *, role: str = "target") -> 
     """
     architectures, mode, cudagraph_mode, splitting_ops = _profile(vllm_config, role)
     cross_pp_loop = _cross_pp_loop_active(vllm_config)
-    required_cg = "PIECEWISE" if cross_pp_loop else REQUIRED_CUDAGRAPH_MODE_NAME
+    required_cg = REQUIRED_CUDAGRAPH_MODE_NAME
     detail = (
         f"architectures={architectures} breakable={os.environ.get(BREAKABLE_ENV)} "
         f"compilation_mode={_name(mode)} cudagraph_mode={_name(cudagraph_mode)}"

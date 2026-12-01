@@ -43,7 +43,12 @@ ENV_LOOPED_ABLATE = "VLLM_LOOPED_ABLATE"
 ENV_LOOP_CD_OMEGA = "VLLM_LOOP_CD_OMEGA"
 ENV_LOOP_CD_REF = "VLLM_LOOP_CD_REF"
 ENV_LOOP_CD_RMS_MATCH = "VLLM_LOOP_CD_RMS_MATCH"
+ENV_LOOP_CD_THINKING = "VLLM_LOOP_CD_THINKING"
 ENV_LOOPED_FP32_LORA = "VLLM_LOOPED_FP32_LORA"
+ENV_LOOPED_MTP_CKPT = "VLLM_LOOPED_MTP_CKPT"
+
+THINK_START_TOKEN_ID = 248068
+THINK_END_TOKEN_ID = 248069
 
 LOOP_PP_HANDOFF_OP_NAME = "vllm::qwen4_exp_loop_pp_handoff"
 
@@ -72,6 +77,20 @@ def _parse_bool_env(name: str, default: bool = False) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def get_loop_inner_model(model: nn.Module | None) -> nn.Module | None:
+    """Return the inner ``Qwen4ExpModel`` holding loop adapters and static buffers."""
+    if model is None:
+        return None
+    lm = getattr(model, "language_model", None)
+    if lm is not None and hasattr(lm, "model"):
+        inner = lm.model
+    else:
+        inner = getattr(model, "model", model)
+    if inner is not None and hasattr(inner, "loop_cfg"):
+        return inner
+    return None
+
+
 def is_looped_qwen4exp_enabled() -> bool:
     """Return True when Looped Qwen4Exp mode is enabled via environment variables."""
     if os.environ.get(ENV_LOOPED_CKPT, "").strip():
@@ -82,20 +101,40 @@ def is_looped_qwen4exp_enabled() -> bool:
     return bool(raw_passes and int(raw_passes) > 1)
 
 
-def is_cross_pp_looping_active(pp_size: int) -> bool:
-    """Return True when PP>1 and multi-pass looping is configured."""
+def is_cross_pp_looping_active(pp_size: int, num_hidden_layers: int = 48) -> bool:
+    """Return True when PP>1, looping is enabled, and the core spans >1 PP stage."""
     if int(pp_size) <= 1 or not is_looped_qwen4exp_enabled():
         return False
     cfg = FlashLoopRuntimeConfig.from_env()
-    return cfg is not None and cfg.num_passes > 1
+    if cfg is None or cfg.num_passes <= 1:
+        return False
+    from vllm.distributed.utils import get_pp_indices
+
+    stage_ranges = [
+        get_pp_indices(int(num_hidden_layers), r, int(pp_size))
+        for r in range(int(pp_size))
+    ]
+    topo = compute_loop_pp_topology(
+        pp_rank=0,
+        pp_size=int(pp_size),
+        stage_ranges=stage_ranges,
+        core_start=cfg.core_start,
+        core_end=cfg.core_end,
+        num_passes=cfg.num_passes,
+    )
+    return bool(topo.is_cross_pp_core)
 
 
 def model_skips_worker_pp_send(model: nn.Module) -> bool:
     """Return True if ``model`` already handled its PP handoff inside ``forward``."""
-    inner = getattr(model, "model", None)
-    if inner is None and hasattr(model, "language_model"):
-        inner = getattr(model.language_model, "model", None)
+    inner = get_loop_inner_model(model)
     return bool(getattr(inner, "loop_skips_worker_pp_send", False))
+
+
+def model_receives_pass0_static_p2p(model: nn.Module) -> bool:
+    """Return True if ``model`` receives Pass-0 via static P2P instead of worker irecv."""
+    inner = get_loop_inner_model(model)
+    return bool(getattr(inner, "loop_receives_pass0_static_p2p", False))
 
 
 @dataclasses.dataclass
@@ -125,6 +164,7 @@ class FlashLoopRuntimeConfig:
     loop_cd_omega: float = 0.0
     loop_cd_ref: str = "prev"
     loop_cd_rms_match: bool = True
+    loop_cd_thinking: bool = True
 
     @property
     def max_extra_passes(self) -> int:
@@ -180,6 +220,8 @@ class FlashLoopRuntimeConfig:
             fields_dict["loop_cd_ref"] = v
         if (v := os.environ.get(ENV_LOOP_CD_RMS_MATCH, "").strip()):
             fields_dict["loop_cd_rms_match"] = _parse_bool_env(ENV_LOOP_CD_RMS_MATCH, True)
+        if (v := os.environ.get(ENV_LOOP_CD_THINKING, "").strip()):
+            fields_dict["loop_cd_thinking"] = _parse_bool_env(ENV_LOOP_CD_THINKING, True)
         if (v := os.environ.get(ENV_LOOPED_FP32_LORA, "").strip()):
             fields_dict["fp32_lora_eval"] = _parse_bool_env(ENV_LOOPED_FP32_LORA, False)
 
@@ -307,6 +349,106 @@ def extra_pass_tag(extra_idx: int) -> str:
 # ---------------------------------------------------------------------------
 
 _CUSTOM_PP_TRANSPORT: Callable[..., Any] | None = None
+_ACTIVE_SEGMENTED_CG: LoopSegmentedCUDAGraph | None = None
+
+
+def get_active_loop_segmented_cg() -> LoopSegmentedCUDAGraph | None:
+    """Return the active ``LoopSegmentedCUDAGraph`` capture context, if any."""
+    return _ACTIVE_SEGMENTED_CG
+
+
+@contextlib.contextmanager
+def _maybe_stream(stream: torch.cuda.Stream | None):
+    if stream is not None and stream != torch.cuda.current_stream(stream.device):
+        with torch.cuda.stream(stream):
+            yield
+    else:
+        yield
+
+
+class LoopSegmentedCUDAGraph:
+    """Per-pass CUDA-graph runner that breaks capture/replay ONLY at PP handoffs."""
+
+    def __init__(self) -> None:
+        self._ops: list[tuple[str, Any]] = []
+        self._pool: Any = None
+        self._current_graph: torch.cuda.CUDAGraph | None = None
+        self._capturing = False
+
+    @property
+    def is_capturing(self) -> bool:
+        return self._capturing
+
+    @property
+    def num_segments(self) -> int:
+        return sum(1 for kind, _ in self._ops if kind == "graph")
+
+    @property
+    def num_handoffs(self) -> int:
+        return sum(1 for kind, _ in self._ops if kind == "handoff")
+
+    def _begin_segment(self) -> None:
+        g = torch.cuda.CUDAGraph()
+        g.capture_begin(pool=self._pool)
+        self._current_graph = g
+
+    def _end_segment(self) -> None:
+        if self._current_graph is not None:
+            self._current_graph.capture_end()
+            self._ops.append(("graph", self._current_graph))
+            self._current_graph = None
+
+    def record_handoff(self, fn: Callable[..., Any], *args: Any) -> Any:
+        from vllm.model_executor.offloader.base import get_offloader
+
+        get_offloader().join_after_forward()
+        self._end_segment()
+        out = fn(*args)
+        self._ops.append(("handoff", (fn, args)))
+        self._begin_segment()
+        return out
+
+    def capture(
+        self,
+        run_fn: Callable[[], Any],
+        pool: Any,
+        stream: torch.cuda.Stream | None = None,
+    ) -> Any:
+        global _ACTIVE_SEGMENTED_CG
+        if _ACTIVE_SEGMENTED_CG is not None:
+            raise RuntimeError("Nested LoopSegmentedCUDAGraph capture is unsupported")
+        self._ops.clear()
+        self._pool = pool
+        self._capturing = True
+        _ACTIVE_SEGMENTED_CG = self
+        try:
+            with _maybe_stream(stream):
+                self._begin_segment()
+                out = run_fn()
+                from vllm.model_executor.offloader.base import get_offloader
+
+                get_offloader().join_after_forward()
+                self._end_segment()
+            return out
+        except BaseException:
+            if self._current_graph is not None:
+                try:
+                    self._current_graph.capture_end()
+                except Exception:
+                    pass
+                self._current_graph = None
+            raise
+        finally:
+            self._capturing = False
+            _ACTIVE_SEGMENTED_CG = None
+
+    def replay(self) -> None:
+        for kind, payload in self._ops:
+            if kind == "graph":
+                payload.replay()
+            else:
+                fn, args = payload
+                fn(*args)
 
 
 def set_custom_pp_transport(fn: Callable[..., Any] | None) -> None:
@@ -329,7 +471,11 @@ def qwen4_exp_loop_pp_handoff_impl(
         return
 
     if get_loop_dummy_run():
-        if op_kind == OP_RECV_TENSOR and recv_buf.numel() > 0:
+        if (
+            op_kind == OP_RECV_TENSOR
+            and recv_buf.numel() > 0
+            and send_tensor.data_ptr() != recv_buf.data_ptr()
+        ):
             n = min(send_tensor.shape[0], recv_buf.shape[0])
             w = min(send_tensor.shape[-1], recv_buf.shape[-1])
             recv_buf[:n, :w].copy_(send_tensor[:n, :w])
@@ -337,22 +483,24 @@ def qwen4_exp_loop_pp_handoff_impl(
 
     pp = get_pp_group()
     if pp.world_size <= 1:
-        if op_kind == OP_RECV_TENSOR:
+        if op_kind == OP_RECV_TENSOR and send_tensor.data_ptr() != recv_buf.data_ptr():
             recv_buf[: send_tensor.shape[0]].copy_(send_tensor)
         return
 
     if op_kind == OP_SEND_PASS0:
         aux_keys = [k for k in aux_keys_csv.split(",") if k]
-        tensor_dict: dict[str, torch.Tensor] = {"hidden_states": send_tensor.contiguous()}
+        tensor_dict: dict[str, torch.Tensor] = {
+            "hidden_states": send_tensor if send_tensor.is_contiguous() else send_tensor.contiguous()
+        }
         for k, t in zip(aux_keys, aux_tensors):
-            tensor_dict[k] = t.contiguous()
+            tensor_dict[k] = t if t.is_contiguous() else t.contiguous()
         pp.send_tensor_dict(
             tensor_dict,
             dst=int(peer_stage),
             all_gather_group=get_tp_group(),
         )
     elif op_kind == OP_SEND_TENSOR:
-        buf = send_tensor.contiguous()
+        buf = send_tensor if send_tensor.is_contiguous() else send_tensor.contiguous()
         handle = torch.distributed.isend(
             buf,
             dst=pp.ranks[int(peer_stage)],
@@ -379,6 +527,18 @@ def qwen4_exp_loop_pp_handoff(
     aux_keys_csv: str,
     aux_tensors: list[torch.Tensor],
 ) -> None:
+    seg = _ACTIVE_SEGMENTED_CG
+    if seg is not None and seg.is_capturing and torch.cuda.is_current_stream_capturing():
+        seg.record_handoff(
+            qwen4_exp_loop_pp_handoff_impl,
+            send_tensor,
+            recv_buf,
+            op_kind,
+            peer_stage,
+            aux_keys_csv,
+            aux_tensors,
+        )
+        return
     qwen4_exp_loop_pp_handoff_impl(
         send_tensor, recv_buf, op_kind, peer_stage, aux_keys_csv, aux_tensors
     )
@@ -450,6 +610,154 @@ def apply_loopcd_hidden(
     return raw.to(m_final.dtype)
 
 
+def apply_loopcd_hidden_masked(
+    m_final: torch.Tensor,
+    m_ref: torch.Tensor,
+    omega_per_token: torch.Tensor,
+    *,
+    rms_match: bool = True,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Apply ``LoopCD-Hidden`` per token; rows with ``omega == 0`` are bit-identical."""
+    omega_col = omega_per_token.to(device=m_final.device, dtype=torch.float32).reshape(
+        m_final.shape[0], 1
+    )
+    mf = m_final.float()
+    mr = m_ref.float()
+    raw = mf + omega_col * (mf - mr)
+    out = (
+        rms_match_global(raw, m_final, eps=eps)
+        if rms_match
+        else raw.to(m_final.dtype)
+    )
+    return torch.where(omega_col != 0.0, out, m_final)
+
+
+def compute_prompt_in_think(
+    token_ids: Sequence[int],
+    think_start_id: int = THINK_START_TOKEN_ID,
+    think_end_id: int = THINK_END_TOKEN_ID,
+) -> bool:
+    """Return True if ``token_ids`` leaves the sequence inside an unclosed ``<think>`` span."""
+    for tid in reversed(token_ids):
+        t = int(tid)
+        if t == think_start_id:
+            return True
+        if t == think_end_id:
+            return False
+    return False
+
+
+class LoopThinkingSpanTracker:
+    """Per-request ``<think>`` span tracker without host synchronization on decode."""
+
+    def __init__(
+        self,
+        max_num_reqs: int,
+        device: torch.device,
+        think_start_id: int = THINK_START_TOKEN_ID,
+        think_end_id: int = THINK_END_TOKEN_ID,
+    ) -> None:
+        self.max_num_reqs = int(max_num_reqs)
+        self.device = device
+        self.think_start_id = int(think_start_id)
+        self.think_end_id = int(think_end_id)
+        # Index max_num_reqs acts as a sink slot for masked/invalid entries.
+        self.req_in_think = torch.zeros(
+            self.max_num_reqs + 1, dtype=torch.bool, device=device
+        )
+
+    def on_add_request(self, req_idx: int, prefill_token_ids: Sequence[int]) -> None:
+        self.req_in_think[int(req_idx)] = compute_prompt_in_think(
+            prefill_token_ids,
+            think_start_id=self.think_start_id,
+            think_end_id=self.think_end_id,
+        )
+
+    def on_remove_request(self, req_idx: int) -> None:
+        self.req_in_think[int(req_idx)] = False
+
+    def on_postprocess_sampled(
+        self,
+        idx_mapping: torch.Tensor,
+        sampled_tokens: torch.Tensor,
+        num_sampled: torch.Tensor,
+    ) -> None:
+        if sampled_tokens.numel() == 0 or idx_mapping.numel() == 0:
+            return
+        req_idx = idx_mapping.to(torch.int64)
+        valid_req = (req_idx >= 0) & (req_idx < self.max_num_reqs)
+        safe_req = torch.where(valid_req, req_idx, self.max_num_reqs)
+        state = self.req_in_think[safe_req]
+        width = sampled_tokens.shape[1]
+        for j in range(width):
+            step_active = valid_req & (num_sampled > j)
+            tok = sampled_tokens[:, j]
+            state = torch.where(
+                step_active & (tok == self.think_start_id),
+                True,
+                torch.where(step_active & (tok == self.think_end_id), False, state),
+            )
+        self.req_in_think[safe_req] = torch.where(valid_req, state, False)
+        self.req_in_think[self.max_num_reqs] = False
+
+    def fill_omega_buffer(
+        self,
+        out_buf: torch.Tensor,
+        omega: float,
+        thinking_only: bool,
+        input_batch: Any,
+        decode_query_len: int,
+    ) -> None:
+        n_pad = int(input_batch.num_tokens_after_padding)
+        n_real = int(input_batch.num_tokens)
+        assert out_buf.shape[0] > n_pad, (
+            f"out_buf length {out_buf.shape[0]} must exceed n_pad={n_pad} for trash slot"
+        )
+        out_buf[:n_pad].zero_()
+        omega_f = float(omega)
+        if omega_f == 0.0 or n_real == 0:
+            return
+        if not thinking_only:
+            out_buf[:n_real].fill_(omega_f)
+            return
+
+        is_decode_np = ~input_batch.is_prefilling_np
+        if not bool(is_decode_np.any()):
+            return
+
+        num_reqs = int(input_batch.num_reqs)
+        dev = out_buf.device
+        q_s = input_batch.query_start_loc[:num_reqs].to(torch.int64)
+        q_e = input_batch.query_start_loc[1 : num_reqs + 1].to(torch.int64)
+        req_idx = input_batch.idx_mapping[:num_reqs].to(torch.int64)
+        valid_req = (req_idx >= 0) & (req_idx < self.max_num_reqs)
+        if input_batch.has_prefill:
+            is_decode_req = (
+                torch.as_tensor(is_decode_np[:num_reqs], device=dev, dtype=torch.bool)
+                & valid_req
+            )
+        else:
+            is_decode_req = valid_req
+        safe_req = torch.where(is_decode_req, req_idx, self.max_num_reqs)
+        state = self.req_in_think[safe_req]
+        trash_pos = torch.tensor(n_pad, dtype=torch.int64, device=dev)
+        n_steps = max(1, int(decode_query_len))
+        for j in range(n_steps):
+            pos = q_s + j
+            in_bounds = is_decode_req & (pos < q_e)
+            safe_pos = torch.where(in_bounds, pos, trash_pos)
+            if j > 0:
+                tok = input_batch.input_ids[torch.where(in_bounds, pos, 0)]
+                state = torch.where(
+                    in_bounds & (tok == self.think_start_id),
+                    True,
+                    torch.where(in_bounds & (tok == self.think_end_id), False, state),
+                )
+            vals = torch.where(in_bounds & state, omega_f, 0.0).to(out_buf.dtype)
+            out_buf[safe_pos] = vals
+
+
 class GroupedStandardRMSNorm(nn.Module):
     """Per-stream 1-centered RMSNorm matching ``looped_qwen38fn.GroupedStandardRMSNorm``."""
 
@@ -513,19 +821,14 @@ class HCPreFoldedWorkspaceEntry(nn.Module):
                 self.g_mix_pass.zero_()
                 self.g_mix_rem.zero_()
         self._pristine_zero = True
-        self._folded.clear()
+        self.refresh_folded()
 
     def mark_loaded(self) -> None:
         self._pristine_zero = False
-        self._folded.clear()
 
-    def pre_fold(
+    def _compute_folded(
         self, p_idx: int, rem_idx: int, max_slot: int | None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        key = (int(p_idx), int(rem_idx), max_slot)
-        cached = self._folded.get(key)
-        if cached is not None:
-            return cached
         gs = self.g_state_base
         gm = self.g_mix_base
         if self.has_pass_gates:
@@ -534,7 +837,23 @@ class HCPreFoldedWorkspaceEntry(nn.Module):
             ri = clamp_slot(rem_idx, n_slots, max_slot)
             gs = gs + self.g_state_pass[pi] + self.g_state_rem[ri]
             gm = gm + self.g_mix_pass[pi] + self.g_mix_rem[ri]
-        pair = (torch.tanh(gs.float()).contiguous(), gm.float().contiguous())
+        return (torch.tanh(gs.float()).contiguous(), gm.float().contiguous())
+
+    def refresh_folded(self) -> None:
+        with torch.no_grad():
+            for (p_idx, rem_idx, max_slot), (buf0, buf1) in self._folded.items():
+                new0, new1 = self._compute_folded(p_idx, rem_idx, max_slot)
+                buf0.copy_(new0.to(device=buf0.device, dtype=buf0.dtype))
+                buf1.copy_(new1.to(device=buf1.device, dtype=buf1.dtype))
+
+    def pre_fold(
+        self, p_idx: int, rem_idx: int, max_slot: int | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (int(p_idx), int(rem_idx), max_slot)
+        cached = self._folded.get(key)
+        if cached is not None:
+            return cached
+        pair = self._compute_folded(p_idx, rem_idx, max_slot)
         self._folded[key] = pair
         return pair
 
@@ -603,19 +922,14 @@ class HCPreFoldedCrossPassMixer(nn.Module):
                 self.dkappa_pass.zero_()
                 self.dkappa_rem.zero_()
         self._pristine_zero = True
-        self._folded.clear()
+        self.refresh_folded()
 
     def mark_loaded(self) -> None:
         self._pristine_zero = False
-        self._folded.clear()
 
-    def pre_fold(
+    def _compute_folded(
         self, p_idx: int, rem_idx: int, max_slot: int | None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        key = (int(p_idx), int(rem_idx), max_slot)
-        cached = self._folded.get(key)
-        if cached is not None:
-            return cached
         g = self.gamma
         dk = self.delta_kappa
         if self.has_pass_gates:
@@ -624,7 +938,23 @@ class HCPreFoldedCrossPassMixer(nn.Module):
             ri = clamp_slot(rem_idx, n_slots, max_slot)
             g = g + self.gamma_pass[pi] + self.gamma_rem[ri]
             dk = dk + self.dkappa_pass[pi] + self.dkappa_rem[ri]
-        pair = (g.float().contiguous(), (1.0 + dk.float()).contiguous())
+        return (g.float().contiguous(), (1.0 + dk.float()).contiguous())
+
+    def refresh_folded(self) -> None:
+        with torch.no_grad():
+            for (p_idx, rem_idx, max_slot), (buf0, buf1) in self._folded.items():
+                new0, new1 = self._compute_folded(p_idx, rem_idx, max_slot)
+                buf0.copy_(new0.to(device=buf0.device, dtype=buf0.dtype))
+                buf1.copy_(new1.to(device=buf1.device, dtype=buf1.dtype))
+
+    def pre_fold(
+        self, p_idx: int, rem_idx: int, max_slot: int | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (int(p_idx), int(rem_idx), max_slot)
+        cached = self._folded.get(key)
+        if cached is not None:
+            return cached
+        pair = self._compute_folded(p_idx, rem_idx, max_slot)
         self._folded[key] = pair
         return pair
 
@@ -778,6 +1108,7 @@ class SlicedLoRALinear(nn.Module):
         max_slot: int | None = None,
         fp32_eval: bool = False,
         lora_active_width: int | None = None,
+        compute_dtype: torch.dtype | None = None,
     ) -> None:
         super().__init__()
         # Store base in a plain dict/attribute? Using nn.Module child keeps weight
@@ -792,6 +1123,7 @@ class SlicedLoRALinear(nn.Module):
         self.max_slot = max_slot
         self.fp32_eval = bool(fp32_eval)
         self.lora_active_width = lora_active_width
+        self.compute_dtype = compute_dtype
         self._ablate = False
 
         # Pre-folded dense/sliced weights materialized in bfloat16/float32
@@ -809,39 +1141,71 @@ class SlicedLoRALinear(nn.Module):
 
     def mark_dirty(self) -> None:
         self._dirty = True
-        self._folded_weights.clear()
 
     def set_ablate(self, ablate: bool) -> None:
         self._ablate = bool(ablate)
 
     def pre_fold(self) -> None:
-        self._folded_weights.clear()
-        for spec in self.slices:
-            store = spec.store
-            if store.rank <= 0 or store._zero:
-                continue
-            a = store.lora_a.float()
-            if self.mode == "row" and self.tp_size > 1:
-                base_in_per_part = getattr(self.base, "input_size_per_partition", store.in_dims)
-                if base_in_per_part < store.in_dims:
-                    start = self.tp_rank * base_in_per_part
-                    a = a[:, start : start + base_in_per_part]
-            b_parts = [store.lora_b.float()[rs:re, :] for rs, re in spec.full_out_slices]
-            b = torch.cat(b_parts, dim=0) if len(b_parts) > 1 else b_parts[0]
-            gate = store.gate_vector(self.p_idx, self.rem_idx, self.max_slot)
-            if gate is not None:
-                b = b * gate.unsqueeze(0)
-            b = b * store.scale
-            self._folded_weights.append((spec.out_offset, a.contiguous(), b.contiguous()))
+        new_entries: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+        with torch.no_grad():
+            for spec in self.slices:
+                store = spec.store
+                if store.rank <= 0 or store._zero:
+                    continue
+                target_dt = (
+                    torch.float32
+                    if self.fp32_eval
+                    else (self.compute_dtype or store.lora_a.dtype)
+                )
+                a = store.lora_a.float()
+                if self.mode == "row" and self.tp_size > 1:
+                    base_in_per_part = getattr(self.base, "input_size_per_partition", store.in_dims)
+                    if base_in_per_part < store.in_dims:
+                        start = self.tp_rank * base_in_per_part
+                        a = a[:, start : start + base_in_per_part]
+                b_parts = [store.lora_b.float()[rs:re, :] for rs, re in spec.full_out_slices]
+                b = torch.cat(b_parts, dim=0) if len(b_parts) > 1 else b_parts[0]
+                gate = store.gate_vector(self.p_idx, self.rem_idx, self.max_slot)
+                if gate is not None:
+                    b = b * gate.unsqueeze(0)
+                b = b * store.scale
+                new_entries.append((
+                    spec.out_offset,
+                    a.to(device=store.lora_a.device, dtype=target_dt).contiguous(),
+                    b.to(device=store.lora_b.device, dtype=target_dt).contiguous(),
+                ))
+            can_copy_inplace = len(self._folded_weights) == len(new_entries) and all(
+                old_off == new_off
+                and old_a.shape == new_a.shape
+                and old_b.shape == new_b.shape
+                and old_a.device == new_a.device
+                and old_b.device == new_b.device
+                and old_a.dtype == new_a.dtype
+                and old_b.dtype == new_b.dtype
+                for (old_off, old_a, old_b), (new_off, new_a, new_b) in zip(
+                    self._folded_weights, new_entries
+                )
+            )
+            if can_copy_inplace:
+                for (_, old_a, old_b), (_, new_a, new_b) in zip(
+                    self._folded_weights, new_entries
+                ):
+                    old_a.copy_(new_a)
+                    old_b.copy_(new_b)
+            else:
+                self._folded_weights = new_entries
         self._dirty = False
 
     def _compute_slice_delta(
         self, x: torch.Tensor, a: torch.Tensor, b: torch.Tensor
     ) -> torch.Tensor:
-        if self.fp32_eval:
-            return F.linear(F.linear(x.float(), a.to(x.device)), b.to(x.device))
-        dt = x.dtype
-        return F.linear(F.linear(x, a.to(device=x.device, dtype=dt)), b.to(device=x.device, dtype=dt))
+        target_dt = torch.float32 if self.fp32_eval else x.dtype
+        if a.device != x.device or a.dtype != target_dt:
+            a = a.to(device=x.device, dtype=target_dt)
+        if b.device != x.device or b.dtype != target_dt:
+            b = b.to(device=x.device, dtype=target_dt)
+        inp = x.float() if (self.fp32_eval and x.dtype != torch.float32) else x
+        return F.linear(F.linear(inp, a), b)
 
     def _all_zero(self) -> bool:
         return self._ablate or all(s.store._zero or s.store.rank <= 0 for s in self.slices)
@@ -1014,6 +1378,7 @@ def build_and_wrap_layer_loras(
     rem_idx: int | None,
     tp_rank: int,
     tp_size: int,
+    compute_dtype: torch.dtype | None = None,
 ) -> list[SlicedLoRALinear]:
     """Wrap one Merlin ``Qwen4ExpDecoderLayer`` using canonical keys in ``stores``."""
     rank = loop_cfg.lora_rank if is_core else loop_cfg.coda_lora_rank
@@ -1065,6 +1430,7 @@ def build_and_wrap_layer_loras(
                 rem_idx=rem_idx,
                 max_slot=max_slot,
                 fp32_eval=fp32,
+                compute_dtype=compute_dtype,
             )
             la.in_proj_qkvz = w_qkvz
             wrappers.append(w_qkvz)
@@ -1085,6 +1451,7 @@ def build_and_wrap_layer_loras(
                 rem_idx=rem_idx,
                 max_slot=max_slot,
                 fp32_eval=fp32,
+                compute_dtype=compute_dtype,
             )
             la.in_proj_ba = w_ba
             if hasattr(la, "use_ba_splitk"):
@@ -1103,6 +1470,7 @@ def build_and_wrap_layer_loras(
             rem_idx=rem_idx,
             max_slot=max_slot,
             fp32_eval=fp32,
+            compute_dtype=compute_dtype,
         )
         la.out_proj = w_out
         wrappers.append(w_out)
@@ -1137,6 +1505,7 @@ def build_and_wrap_layer_loras(
                 max_slot=max_slot,
                 fp32_eval=fp32,
                 lora_active_width=qkv_local_width,
+                compute_dtype=compute_dtype,
             )
             sa.qkv_proj = w_qkv
             wrappers.append(w_qkv)
@@ -1152,6 +1521,7 @@ def build_and_wrap_layer_loras(
             rem_idx=rem_idx,
             max_slot=max_slot,
             fp32_eval=fp32,
+            compute_dtype=compute_dtype,
         )
         sa.o_proj = w_o
         wrappers.append(w_o)
@@ -1204,6 +1574,7 @@ def build_and_wrap_layer_loras(
                 rem_idx=rem_idx,
                 max_slot=max_slot,
                 fp32_eval=fp32,
+                compute_dtype=compute_dtype,
             )
             se.gate_up_proj = w_gu
             wrappers.append(w_gu)
@@ -1220,6 +1591,7 @@ def build_and_wrap_layer_loras(
             rem_idx=rem_idx,
             max_slot=max_slot,
             fp32_eval=fp32,
+            compute_dtype=compute_dtype,
         )
         se.down_proj = w_dn
         wrappers.append(w_dn)
@@ -1243,6 +1615,7 @@ def build_and_wrap_layer_loras(
             rem_idx=rem_idx,
             max_slot=max_slot,
             fp32_eval=fp32,
+            compute_dtype=compute_dtype,
         )
         mlp.gate = w_gate
         if hasattr(mlp, "experts"):
@@ -1326,8 +1699,10 @@ def load_loop_checkpoint(model: nn.Module, ckpt_path: str | Path) -> dict[str, i
 
     if ws_entry is not None and touched_ws:
         ws_entry.mark_loaded()
+        ws_entry.refresh_folded()
     for lid in touched_mixers:
         mixers[lid].mark_loaded()
+        mixers[lid].refresh_folded()
     for prefix in touched_stores:
         stores[prefix].mark_loaded()
 
@@ -1365,10 +1740,8 @@ def zero_loop_adapters(model: nn.Module) -> None:
 
 
 def set_loop_cd_omega(model: nn.Module, omega: float) -> None:
-    inner = getattr(model, "model", model)
-    if hasattr(inner, "language_model"):
-        inner = inner.language_model.model
-    cfg = getattr(inner, "loop_cfg", None)
+    inner = get_loop_inner_model(model)
+    cfg = getattr(inner, "loop_cfg", None) if inner is not None else None
     if cfg is not None:
         cfg.loop_cd_omega = float(omega)
 

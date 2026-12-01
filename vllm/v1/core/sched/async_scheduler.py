@@ -26,7 +26,12 @@ class AsyncScheduler(Scheduler):
         ):
             from vllm.models.qwen4_exp.nvidia.looped import is_cross_pp_looping_active
 
-            if is_cross_pp_looping_active(self.pp_size):
+            num_layers = getattr(
+                getattr(self.vllm_config.model_config, "hf_text_config", None),
+                "num_hidden_layers",
+                48,
+            )
+            if is_cross_pp_looping_active(self.pp_size, num_hidden_layers=num_layers):
                 self.decode_stagger = 1
         # Default off.
         self.pp_decode_balance = envs.VLLM_MERLIN_PP_DECODE_BALANCE

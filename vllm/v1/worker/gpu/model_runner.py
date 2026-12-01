@@ -418,6 +418,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Decode context parallelism.
         self.dcp_size = self.parallel_config.decode_context_parallel_size
         self.use_dcp = self.dcp_size > 1
+        self._loop_think_tracker: Any = None
         self.dcp_rank = get_dcp_group().rank_in_group if self.use_dcp else 0
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
 
@@ -771,6 +772,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         get_offloader().post_init()
+
+        from vllm.models.qwen4_exp.nvidia.looped import (
+            LoopThinkingSpanTracker,
+            get_loop_inner_model,
+        )
+
+        loop_inner = get_loop_inner_model(self.model)
+        if (
+            loop_inner is not None
+            and getattr(loop_inner, "_loop_cd_omega_buf", None) is not None
+        ):
+            self._loop_think_tracker = LoopThinkingSpanTracker(
+                self.max_num_reqs, self.device
+            )
+        else:
+            self._loop_think_tracker = None
 
         if self.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE:
             compile_model_with_stock_torch(self.model, self.vllm_config)
@@ -1566,6 +1583,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
             return False
+        if self._loop_think_tracker is not None:
+            self._loop_think_tracker.on_remove_request(req_idx)
         if self.pooling_runner is not None:
             self.pooling_runner.remove_request(req_idx)
         if self.pp_handler is not None:
@@ -1646,6 +1665,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
             )
             req_index = self.req_states.req_id_to_index[req_id]
+            if self._loop_think_tracker is not None:
+                self._loop_think_tracker.on_add_request(
+                    req_index, new_req_data.prefill_token_ids
+                )
             if self.adaptive_verification is not None:
                 self.adaptive_verification.add_request(req_index)
 
@@ -2235,6 +2258,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         # post_update wrote num_computed_tokens on the GPU: older snapshots are stale.
         self.req_states.nct_epoch += 1
+        if self._loop_think_tracker is not None:
+            self._loop_think_tracker.on_postprocess_sampled(
+                idx_mapping, sampled_tokens, num_sampled
+            )
 
         if defer_state_tail:
             # The model state's commits wait for flush_deferred_postprocess().
@@ -2715,15 +2742,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             model_inputs["inputs_embeds"] = None
 
             # Prepare the intermediate tensors.
-            assert intermediate_tensors is not None
+            from vllm.models.qwen4_exp.nvidia.looped import (
+                model_receives_pass0_static_p2p,
+            )
+
             assert self.intermediate_tensors is not None
             n = input_batch.num_tokens_after_padding
-            new_tensors = {
-                k: v[:n]
-                if dummy_run
-                else v[:n].copy_(intermediate_tensors.tensors[k][:n])
-                for k, v in self.intermediate_tensors.tensors.items()
-            }
+            if model_receives_pass0_static_p2p(self.model):
+                # Pass-0 activation arrives via OP_RECV_TENSOR inside forward.
+                new_tensors = {
+                    k: v[:n]
+                    for k, v in self.intermediate_tensors.tensors.items()
+                }
+            else:
+                assert intermediate_tensors is not None
+                new_tensors = {
+                    k: v[:n]
+                    if dummy_run
+                    else v[:n].copy_(intermediate_tensors.tensors[k][:n])
+                    for k, v in self.intermediate_tensors.tensors.items()
+                }
             model_inputs["intermediate_tensors"] = IntermediateTensors(new_tensors)
             del intermediate_tensors
 
@@ -2758,6 +2796,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # A proven exact PP0 hit sends the
         # lookahead step's output instead of running the forward.
         look_output = None
+        if self._loop_think_tracker is not None:
+            from vllm.models.qwen4_exp.nvidia.looped import get_loop_inner_model
+
+            loop_inner = get_loop_inner_model(self.model)
+            loop_cfg = getattr(loop_inner, "loop_cfg", None)
+            omega_buf = getattr(loop_inner, "_loop_cd_omega_buf", None)
+            if loop_cfg is not None and omega_buf is not None:
+                self._loop_think_tracker.fill_omega_buffer(
+                    omega_buf,
+                    0.0 if dummy_run else float(loop_cfg.loop_cd_omega),
+                    bool(getattr(loop_cfg, "loop_cd_thinking", True)),
+                    input_batch,
+                    self.decode_query_len,
+                )
         from vllm.models.qwen4_exp.nvidia.looped import set_loop_dummy_run
 
         set_loop_dummy_run(bool(dummy_run))

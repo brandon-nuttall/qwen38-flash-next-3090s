@@ -635,7 +635,12 @@ class VllmConfig:
                     is_cross_pp_looping_active,
                 )
 
-                if is_cross_pp_looping_active(pp_size):
+                num_layers = getattr(
+                    getattr(self.model_config, "hf_text_config", None),
+                    "num_hidden_layers",
+                    48,
+                )
+                if is_cross_pp_looping_active(pp_size, num_hidden_layers=num_layers):
                     return 1
         if self.scheduler_config.async_scheduling:
             if self.use_v2_model_runner:
@@ -2272,8 +2277,16 @@ class VllmConfig:
                 is_cross_pp_looping_active,
             )
 
+            num_layers = getattr(
+                getattr(self.model_config, "hf_text_config", None),
+                "num_hidden_layers",
+                48,
+            )
             if (
-                is_cross_pp_looping_active(self.parallel_config.pipeline_parallel_size)
+                is_cross_pp_looping_active(
+                    self.parallel_config.pipeline_parallel_size,
+                    num_hidden_layers=num_layers,
+                )
                 and LOOP_PP_HANDOFF_OP_NAME not in self.compilation_config.splitting_ops
             ):
                 self.compilation_config.splitting_ops.append(LOOP_PP_HANDOFF_OP_NAME)

@@ -548,6 +548,11 @@ class Qwen4ExpMTP(
         return self.logits_processor(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        import os
+        from pathlib import Path
+
+        from .looped import ENV_LOOPED_MTP_CKPT
+
         def remap_weight_names():
             for name, weight in weights:
                 remapped_name = _remap_mtp_weight_name(name)
@@ -563,6 +568,47 @@ class Qwen4ExpMTP(
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
         loaded = loader.load_weights(remap_weight_names(), mapper=mapper)
+
+        mtp_overlay = os.environ.get(ENV_LOOPED_MTP_CKPT, "").strip()
+        if mtp_overlay:
+            overlay_path = Path(mtp_overlay)
+            if not overlay_path.is_file():
+                raise FileNotFoundError(
+                    f"VLLM_LOOPED_MTP_CKPT checkpoint not found: {overlay_path}"
+                )
+            from safetensors import safe_open
+
+            start_prefix = f"mtp.layers.{self.model.mtp_start_layer_idx}."
+            bare_prefixes = (
+                "fc_embedding.",
+                "fc_hidden.",
+                "pre_fc_norm_embedding.",
+                "pre_fc_norm_hidden.",
+                "hyper_connection_mixer.",
+                "layers.",
+            )
+
+            def _iter_overlay_weights():
+                with safe_open(str(overlay_path), framework="pt", device="cpu") as f:
+                    for key in f.keys():
+                        norm_key = key
+                        if norm_key.startswith(start_prefix):
+                            norm_key = "mtp.layers.0." + norm_key[len(start_prefix) :]
+                        elif norm_key.startswith(bare_prefixes):
+                            norm_key = "mtp." + norm_key
+                        remapped = _remap_mtp_weight_name(norm_key)
+                        if remapped is None:
+                            continue
+                        yield remapped, f.get_tensor(key)
+
+            overlay_loaded = loader.load_weights(_iter_overlay_weights(), mapper=mapper)
+            loaded.update(overlay_loaded)
+            logger.info(
+                "Qwen4Exp Looped MTP: overlaid %d calibrated tensors from %s",
+                len(overlay_loaded),
+                overlay_path,
+            )
+
         maybe_load_mtp_qsa_static_kv_scales(self)
         return loaded
 

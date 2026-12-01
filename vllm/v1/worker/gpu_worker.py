@@ -1641,6 +1641,20 @@ class Worker(WorkerBase):
             "deferred_steps": runner._recoverssm_deferred_steps,
         }
 
+    def reload_loop_adapters(self, ckpt_path: str) -> dict[str, int]:
+        """Hot-swap Looped Qwen4Exp adapter weights in place via /collective_rpc."""
+        model = self.model_runner.get_model()
+        res = model.reload_loop_adapters(str(ckpt_path))
+        torch.cuda.synchronize(self.device)
+        return res
+
+    def set_loop_cd_omega(self, omega: float | str) -> dict[str, float]:
+        """Set LoopCD-Hidden extrapolation strength omega via /collective_rpc."""
+        model = self.model_runner.get_model()
+        val = float(omega)
+        model.set_loop_cd_omega(val)
+        return {"loop_cd_omega": val}
+
     def annotate_profile(self, scheduler_output):
         # add trace annotation so that we can easily distinguish
         # context/generation request numbers in each iteration.
@@ -1786,9 +1800,18 @@ class Worker(WorkerBase):
                 handle.wait()
             self._pp_send_work = []
 
+        from vllm.models.qwen4_exp.nvidia.looped import (
+            model_receives_pass0_static_p2p,
+            model_skips_worker_pp_send,
+        )
+
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
-        if forward_pass and not get_pp_group().is_first_rank:
+        if (
+            forward_pass
+            and not get_pp_group().is_first_rank
+            and not model_receives_pass0_static_p2p(self.model_runner.model)
+        ):
             tensor_dict, comm_handles, comm_postprocess = (
                 get_pp_group().irecv_tensor_dict(
                     all_gather_group=get_tp_group(),
@@ -1822,8 +1845,6 @@ class Worker(WorkerBase):
             parallel_config.distributed_executor_backend != "external_launcher"
             and not get_pp_group().is_last_rank
         )
-
-        from vllm.models.qwen4_exp.nvidia.looped import model_skips_worker_pp_send
 
         if model_skips_worker_pp_send(self.model_runner.model):
             if self.use_v2_model_runner and self.model_runner.is_pooling_model:
