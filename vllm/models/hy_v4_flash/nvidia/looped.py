@@ -30,6 +30,7 @@ from torch import nn
 import torch.nn.functional as F
 from safetensors import safe_open
 
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
@@ -487,6 +488,26 @@ def hy4_flash_loop_pp_handoff_impl(
         raise ValueError(f"Unknown Cross-PP op_kind={op_kind}")
 
 
+@eager_break_during_capture
+def hy4_flash_loop_pp_handoff(
+    send_tensor: torch.Tensor,
+    recv_buf: torch.Tensor,
+    op_kind: int,
+    peer_stage: int,
+) -> None:
+    seg_cg = get_active_loop_segmented_cg()
+    if seg_cg is not None and seg_cg.is_capturing and torch.cuda.is_current_stream_capturing():
+        seg_cg.record_handoff(
+            hy4_flash_loop_pp_handoff_impl,
+            send_tensor,
+            recv_buf,
+            int(op_kind),
+            int(peer_stage),
+        )
+        return
+    hy4_flash_loop_pp_handoff_impl(send_tensor, recv_buf, int(op_kind), int(peer_stage))
+
+
 def hy4_flash_loop_pp_handoff_fake(
     send_tensor: torch.Tensor,
     recv_buf: torch.Tensor,
@@ -499,7 +520,7 @@ def hy4_flash_loop_pp_handoff_fake(
 if not hasattr(torch.ops.vllm, "hy4_flash_loop_pp_handoff"):
     direct_register_custom_op(
         op_name="hy4_flash_loop_pp_handoff",
-        op_func=hy4_flash_loop_pp_handoff_impl,
+        op_func=hy4_flash_loop_pp_handoff,
         mutates_args=["recv_buf"],
         fake_impl=hy4_flash_loop_pp_handoff_fake,
         target_lib=vllm_lib,
@@ -512,19 +533,9 @@ def _exec_pp_handoff(
     op_kind: int,
     peer_stage: int,
 ) -> None:
-    seg_cg = get_active_loop_segmented_cg()
-    if seg_cg is not None and seg_cg.is_capturing:
-        seg_cg.record_handoff(
-            hy4_flash_loop_pp_handoff_impl,
-            send_tensor,
-            recv_buf,
-            int(op_kind),
-            int(peer_stage),
-        )
-    else:
-        torch.ops.vllm.hy4_flash_loop_pp_handoff(
-            send_tensor, recv_buf, int(op_kind), int(peer_stage)
-        )
+    torch.ops.vllm.hy4_flash_loop_pp_handoff(
+        send_tensor, recv_buf, int(op_kind), int(peer_stage)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1419,6 +1430,7 @@ class ExtraPassHy4LayerShell(nn.Module):
             return out
         return base_attn.post_proj_norm(out) if base_attn.post_proj_norm is not None else out
 
+    @eager_break_during_capture
     def _indexer_and_attn(self, hidden, q_c, positions, q, kv_c, k_pe, out, rotary_emb):
         if self.indexer is not None:
             self.indexer(hidden, q_c, positions, rotary_emb)
