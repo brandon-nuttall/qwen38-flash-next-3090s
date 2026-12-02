@@ -21,6 +21,18 @@ class AsyncScheduler(Scheduler):
         self.decode_stagger = self.pp_size
         if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
             self.decode_stagger = 1
+        elif self.pp_size > 1 and "HYV4Flash" in (
+            getattr(self.vllm_config.model_config, "architecture", None) or ""
+        ):
+            from vllm.models.hy_v4_flash.nvidia.looped import is_cross_pp_looping_active
+
+            num_layers = getattr(
+                getattr(self.vllm_config.model_config, "hf_text_config", None),
+                "num_hidden_layers",
+                42,
+            )
+            if is_cross_pp_looping_active(self.pp_size, num_hidden_layers=num_layers):
+                self.decode_stagger = 1
         # Default off.
         self.pp_decode_balance = envs.VLLM_MERLIN_PP_DECODE_BALANCE
         self._pp_decode_logged_rows = 0

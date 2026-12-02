@@ -270,7 +270,12 @@ ROW_HY4_SPEED = (
     "MERLIN_HY4_ENGRAM_EARLY", "MERLIN_HY4_BF16_GEMM", "MERLIN_HY4_GATE_FP32",
     "MERLIN_HY4_SELECT_TOPK_UNSORTED", "MERLIN_HY4_INDEXER_CAST_REUSE",
     "MERLIN_HY4_ENGRAM_QUERY_PACK", "MERLIN_HY4_ROUTER_DOWN_OVERLAP",
-    "MERLIN_HY4_MLA_OUTPUT_BUFFER", "MERLIN_HY4_PAIR_REDUCE",
+    "MERLIN_HY4_MLA_OUTPUT_BUFFER", "MERLIN_HY4_PAIR_REDUCE", "MERLIN_HY4_FUSE_IHC",
+)
+ROW_HY4_LOOP = (
+    "VLLM_LOOPED_PASSES",
+    "VLLM_LOOPED_ZERO_INIT",
+    "VLLM_LOOP_CD_OMEGA",
 )
 # The Inkling speed word an inkling2-mini row may default on (3.0.2.3): a 0/1 engine knob, a caller's export
 # wins (NAME=0 = off). inkling2_lane applies it only where it acts (P2P on, TP2/TP4).
@@ -301,7 +306,7 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
     # (Hy4 Flash 3.0.2.2 defaults) the Hy4 speed flags, each "0" or "1"
     hy4 = reg.get("model") == "hy4flash"
     if hy4:
-        allowed = ROW_COLD_EXPERTS + ROW_HY4_SPEED
+        allowed = ROW_COLD_EXPERTS + ROW_HY4_SPEED + ROW_HY4_LOOP
         extra = sorted(k for k in env if k not in allowed)
         if extra:
             return [f"{pid}: a hy4flash row's env may set only {', '.join(allowed)}, not {', '.join(extra)}"]

@@ -665,6 +665,9 @@ class HYV4DFlyForCausalLM(nn.Module):
         if not self.has_own_embed_tokens:
             # The speculator binds the target's table (#68296 dfly.py:489-491).
             self.model.embed_tokens = None
+        from vllm.models.hy_v4_flash.nvidia.looped import overlay_dfly_calibrated_weights
+
+        overlay_dfly_calibrated_weights(self)
         return loaded
 
     def _verify_parts(self) -> None:

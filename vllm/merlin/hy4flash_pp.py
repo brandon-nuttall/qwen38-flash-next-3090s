@@ -206,3 +206,7 @@ def verify_and_update_hy4flash_config(vllm_config: Any) -> None:
     pp = vllm_config.parallel_config.pipeline_parallel_size
     if pp > 1:
         stage_bounds(text.num_hidden_layers, pp)
+        from vllm.models.hy_v4_flash.nvidia.looped import is_cross_pp_looping_active
+
+        if is_cross_pp_looping_active(pp, num_hidden_layers=text.num_hidden_layers):
+            vllm_config.scheduler_config.async_scheduling = False

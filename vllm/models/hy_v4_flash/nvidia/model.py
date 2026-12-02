@@ -52,6 +52,7 @@ from vllm.models.hy_v4_flash.weights import (
     PACKED_MODULES_MAPPING,
     expert_pieces,
     expert_target,
+    is_loop_runtime_parameter_name,
     module_parameter_name,
     required_parameter_names,
     target_weight_name,
@@ -256,6 +257,9 @@ class HYV4FlashModel(HYV4Model):
         # #68296 hy_v4/nvidia/model.py:268-271
         speculative = vllm_config.speculative_config
         self.dfly_enabled = speculative is not None and speculative.method == "dfly"
+        from .looped import install_hy4_loop_runtime
+
+        install_hy4_loop_runtime(self, vllm_config)
 
     def embed_input_ids(self, input_ids):
         # #68296 hy_v4/nvidia/model.py:389-392. A draft
@@ -300,6 +304,17 @@ class HYV4FlashModel(HYV4Model):
         inputs_embeds=None,
         lookback_token_ids=None,
     ):
+        if getattr(self, "loop_topo", None) is not None and self.loop_cfg.num_passes > 1:
+            from .looped import forward_hy4_looped
+
+            return forward_hy4_looped(
+                self,
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                lookback_token_ids,
+            )
         if self.engram_hash is None:
             return super().forward(
                 input_ids, positions, intermediate_tensors, inputs_embeds
@@ -501,7 +516,12 @@ class HYV4FlashModel(HYV4Model):
                     f"{int(head) - embedding.head_start}.{leaf}"
                 )
             if name not in parameters:
-                raise ValueError(f"Unknown Flash checkpoint weight: {name}")
+                mod, _, leaf = name.rpartition(".")
+                alt = f"{mod}.base_layer.{leaf}"
+                if alt in parameters:
+                    name = alt
+                else:
+                    raise ValueError(f"Unknown Flash checkpoint weight: {name}")
             parameter = parameters[name]
             shard = getattr(value, "shard_id", None)
             self._record_part(name, shard)
@@ -616,4 +636,26 @@ class HYV4FlashForCausalLM(HYV4ForCausalLM):
         if missing:
             raise ValueError(f"Missing Flash checkpoint weights: {sorted(missing)}")
         self.model.verify_loaded_parts()
+        for name, _ in self.named_parameters():
+            if is_loop_runtime_parameter_name(name):
+                loaded.add(name)
         return loaded
+
+    def process_weights_after_loading(self) -> None:
+        from .looped import finalize_hy4_loop_after_base_weights
+
+        finalize_hy4_loop_after_base_weights(self.model)
+
+    def reload_loop_adapters(self, ckpt_path: str) -> dict[str, int]:
+        from .looped import (
+            finalize_hy4_loop_after_base_weights,
+            reload_hy4_loop_adapters,
+        )
+
+        finalize_hy4_loop_after_base_weights(self.model)
+        return reload_hy4_loop_adapters(self.model, ckpt_path)
+
+    def set_loop_cd_omega(self, omega: float) -> None:
+        from .looped import set_hy4_loop_cd_omega
+
+        set_hy4_loop_cd_omega(self.model, float(omega))

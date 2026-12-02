@@ -57,6 +57,26 @@ def warm_pp_communicators(
         )
     for handle in handles:
         handle.wait()
+    if pp.world_size > 1:
+        from vllm.models.hy_v4_flash.nvidia.looped import is_cross_pp_looping_active
+
+        if is_cross_pp_looping_active(pp.world_size):
+            rev_handles = []
+            for dst_r in range(pp.rank_in_group):
+                rev_handles.append(
+                    torch.distributed.isend(
+                        buf, dst=pp.ranks[dst_r], group=pp.device_group
+                    )
+                )
+            for src_r in range(pp.rank_in_group + 1, pp.world_size):
+                recv_rev = torch.empty_like(buf)
+                rev_handles.append(
+                    torch.distributed.irecv(
+                        recv_rev, src=pp.ranks[src_r], group=pp.device_group
+                    )
+                )
+            for handle in rev_handles:
+                handle.wait()
     torch.distributed.broadcast(buf, src=last_rank, group=broadcast_group)
     torch.cuda.synchronize(device)
     free_after = torch.cuda.mem_get_info(device)[0]

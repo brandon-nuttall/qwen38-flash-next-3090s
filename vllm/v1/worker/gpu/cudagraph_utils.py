@@ -547,28 +547,79 @@ class CudaGraphManager:
                         assert graph_desc not in self.graphs, (
                             f"Graph already captured for {desc}"
                         )
-                        graph = torch.cuda.CUDAGraph()
+                        arch_name = (
+                            getattr(
+                                self.vllm_config.model_config, "architecture", None
+                            )
+                            or ""
+                        )
+                        use_loop_segmented_cg = False
+                        if (
+                            desc.cg_mode == CUDAGraphMode.FULL
+                            and desc.num_ubatches == 1
+                            and "HYV4Flash" in arch_name
+                        ):
+                            from vllm.models.hy_v4_flash.nvidia.looped import (
+                                LoopSegmentedCUDAGraph,
+                                is_cross_pp_looping_active,
+                            )
+
+                            pp_size = (
+                                self.vllm_config.parallel_config.pipeline_parallel_size
+                            )
+                            num_layers = getattr(
+                                getattr(
+                                    self.vllm_config.model_config,
+                                    "hf_text_config",
+                                    None,
+                                ),
+                                "num_hidden_layers",
+                                42,
+                            )
+                            use_loop_segmented_cg = is_cross_pp_looping_active(
+                                pp_size, num_hidden_layers=num_layers
+                            )
+
                         # Sync offloader's copy stream before capture.
                         # Ensure any pre-capture prefetches from offloader are complete.
                         get_offloader().sync_prev_onload()
                         if self._capture_mem_samples is not None:
                             torch.accelerator.synchronize()
                             free_before = torch.accelerator.get_memory_info()[0]
-                        # The PLE copy-geometry observer wraps the capture so its
-                        # post-capture checks run after the graph closes.
-                        with (
-                            self.capture_ple_copy_geometry(desc),
-                            capture_pool(self.pool, self.vllm_config) as pool,
-                            torch.cuda.graph(
-                                graph, pool, stream=self._capture_stream(desc)
-                            ),
-                        ):
-                            forward_fn(CUDAGraphMode.NONE)
-                            # Join offloader's copy stream after forward to avoid
-                            # unjoined stream error. The last layer's start_prefetch
-                            # forks copy_stream, but wait_prefetch only happens in
-                            # the next forward pass.
-                            get_offloader().join_after_forward()
+                        if use_loop_segmented_cg:
+                            graph = LoopSegmentedCUDAGraph()
+                            with (
+                                self.capture_ple_copy_geometry(desc),
+                                capture_pool(self.pool, self.vllm_config) as pool,
+                            ):
+                                graph.capture(
+                                    lambda: forward_fn(CUDAGraphMode.NONE),
+                                    pool=pool,
+                                    stream=self._capture_stream(desc),
+                                )
+                            logger.info_once(
+                                "Captured LoopSegmentedCUDAGraph (%d segments, %d PP handoffs) for %s",
+                                graph.num_segments,
+                                graph.num_handoffs,
+                                graph_desc,
+                            )
+                        else:
+                            graph = torch.cuda.CUDAGraph()
+                            # The PLE copy-geometry observer wraps the capture so its
+                            # post-capture checks run after the graph closes.
+                            with (
+                                self.capture_ple_copy_geometry(desc),
+                                capture_pool(self.pool, self.vllm_config) as pool,
+                                torch.cuda.graph(
+                                    graph, pool, stream=self._capture_stream(desc)
+                                ),
+                            ):
+                                forward_fn(CUDAGraphMode.NONE)
+                                # Join offloader's copy stream after forward to avoid
+                                # unjoined stream error. The last layer's start_prefetch
+                                # forks copy_stream, but wait_prefetch only happens in
+                                # the next forward pass.
+                                get_offloader().join_after_forward()
                         if self._capture_mem_samples is not None:
                             torch.accelerator.synchronize()
                             free_after = torch.accelerator.get_memory_info()[0]

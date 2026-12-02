@@ -624,9 +624,24 @@ class VllmConfig:
 
     @property
     def max_concurrent_batches(self) -> int:
-        # PP requires PP-size concurrent batches to fill the pipeline.
-        # Async scheduling requires 2 concurrent batches to overlap.
+        # PP requires PP-size concurrent batches to fill the pipeline, unless
+        # Looped HYV4Flash Cross-PP is active (bidirectional per-pass handoff
+        # runs lockstep within a single batch per step).
         pp_size = self.parallel_config.pipeline_parallel_size
+        if pp_size > 1 and self.model_config is not None:
+            arch = getattr(self.model_config, "architecture", None) or ""
+            if "HYV4Flash" in arch:
+                from vllm.models.hy_v4_flash.nvidia.looped import (
+                    is_cross_pp_looping_active,
+                )
+
+                num_layers = getattr(
+                    getattr(self.model_config, "hf_text_config", None),
+                    "num_hidden_layers",
+                    42,
+                )
+                if is_cross_pp_looping_active(pp_size, num_hidden_layers=num_layers):
+                    return 1
         if self.scheduler_config.async_scheduling:
             if self.use_v2_model_runner:
                 return pp_size + 1
@@ -2251,6 +2266,30 @@ class VllmConfig:
             all2all_backend=self.parallel_config.all2all_backend,
             data_parallel_size=effective_dp_size,
         )
+        if (
+            self.parallel_config.pipeline_parallel_size > 1
+            and self.model_config is not None
+            and "HYV4Flash" in (getattr(self.model_config, "architecture", None) or "")
+            and isinstance(self.compilation_config.splitting_ops, list)
+        ):
+            from vllm.models.hy_v4_flash.nvidia.looped import (
+                LOOP_PP_HANDOFF_OP_NAME,
+                is_cross_pp_looping_active,
+            )
+
+            num_layers = getattr(
+                getattr(self.model_config, "hf_text_config", None),
+                "num_hidden_layers",
+                42,
+            )
+            if (
+                is_cross_pp_looping_active(
+                    self.parallel_config.pipeline_parallel_size,
+                    num_hidden_layers=num_layers,
+                )
+                and LOOP_PP_HANDOFF_OP_NAME not in self.compilation_config.splitting_ops
+            ):
+                self.compilation_config.splitting_ops.append(LOOP_PP_HANDOFF_OP_NAME)
 
         # final check of cudagraph mode after all possible updates
         if (

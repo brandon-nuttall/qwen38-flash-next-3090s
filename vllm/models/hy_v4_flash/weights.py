@@ -76,9 +76,25 @@ def is_cache_default(name: str) -> bool:
     return ".mla_attn." in name and name.rsplit(".", 1)[-1] in CACHE_DEFAULTS
 
 
+def is_loop_runtime_parameter_name(name: str) -> bool:
+    """Parameters owned by the Looped Hy4-Flash runtime (not in the base checkpoint)."""
+    dotted = f".{name}"
+    return (
+        ".loop_workspace_entry." in dotted
+        or ".loop_mixers." in dotted
+        or ".loop_extra_passes." in dotted
+        or ".lora_a" in name
+        or ".lora_b_folded" in name
+    )
+
+
 def required_parameter_names(named_parameters) -> set[str]:
     """Parameters a complete checkpoint must load."""
-    return {name for name, _ in named_parameters if not is_cache_default(name)}
+    return {
+        name
+        for name, _ in named_parameters
+        if not is_cache_default(name) and not is_loop_runtime_parameter_name(name)
+    }
 
 
 def target_weight_name(config, name: str) -> str | None:

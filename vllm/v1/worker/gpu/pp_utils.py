@@ -95,6 +95,11 @@ class PPHandler:
         ring_depth = get_pp_group().world_size
         if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
             ring_depth = 1
+        elif ring_depth > 1:
+            from vllm.models.hy_v4_flash.nvidia.looped import is_cross_pp_looping_active
+
+            if is_cross_pp_looping_active(ring_depth):
+                ring_depth = 1
         self.queue: deque[PendingRecv | None] = (
             deque() if self.is_last_rank else deque([None] * ring_depth)
         )

@@ -418,6 +418,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Decode context parallelism.
         self.dcp_size = self.parallel_config.decode_context_parallel_size
         self.use_dcp = self.dcp_size > 1
+        self._loop_think_tracker: Any = None
         self.dcp_rank = get_dcp_group().rank_in_group if self.use_dcp else 0
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
 
@@ -771,6 +772,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         get_offloader().post_init()
+
+        from vllm.models.hy_v4_flash.nvidia.looped import (
+            LoopThinkingSpanTracker,
+            get_loop_inner_model,
+        )
+
+        loop_inner = get_loop_inner_model(self.model)
+        if (
+            loop_inner is not None
+            and getattr(loop_inner, "_loop_cd_omega_buf", None) is not None
+        ):
+            self._loop_think_tracker = LoopThinkingSpanTracker(
+                self.max_num_reqs, self.device
+            )
+        else:
+            self._loop_think_tracker = None
 
         if self.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE:
             compile_model_with_stock_torch(self.model, self.vllm_config)
@@ -1484,30 +1501,40 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_buffers = self.input_buffers
                     if self.pcp_manager is not None:
                         input_buffers = self.pcp_manager.input_buffers
-                    self.cudagraph_manager.capture(
-                        self.model,
-                        self.model_state,
-                        input_buffers,
-                        self.intermediate_tensors,
-                        self.block_tables,
-                        self.attn_groups,
-                        self.kv_cache_config,
-                        pcp_manager=self.pcp_manager,
-                        has_lora=self.lora_config is not None,
-                        use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
-                        lora_capture_hook=create_lora_capture_hook(
-                            self.lora_config, self
-                        ),
+                    from vllm.models.hy_v4_flash.nvidia.looped import (
+                        get_loop_dummy_run,
+                        set_loop_dummy_run,
                     )
-                    self.model_state.capture_inner_cudagraphs(
-                        input_buffers,
-                        self.block_tables,
-                        self.attn_groups,
-                        self.kv_cache_config,
-                    )
-                    if self.speculator is not None:
-                        with use_workspace_lane(self._draft_workspace_lane):
-                            self.speculator.capture()
+
+                    prev_loop_dummy = get_loop_dummy_run()
+                    set_loop_dummy_run(True)
+                    try:
+                        self.cudagraph_manager.capture(
+                            self.model,
+                            self.model_state,
+                            input_buffers,
+                            self.intermediate_tensors,
+                            self.block_tables,
+                            self.attn_groups,
+                            self.kv_cache_config,
+                            pcp_manager=self.pcp_manager,
+                            has_lora=self.lora_config is not None,
+                            use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
+                            lora_capture_hook=create_lora_capture_hook(
+                                self.lora_config, self
+                            ),
+                        )
+                        self.model_state.capture_inner_cudagraphs(
+                            input_buffers,
+                            self.block_tables,
+                            self.attn_groups,
+                            self.kv_cache_config,
+                        )
+                        if self.speculator is not None:
+                            with use_workspace_lane(self._draft_workspace_lane):
+                                self.speculator.capture()
+                    finally:
+                        set_loop_dummy_run(prev_loop_dummy)
                     if self.adaptive_verification is not None and not profile_only:
                         with self.step_timing.collect() as timings:
                             for batch in self.adaptive_verification.batches_to_profile(
@@ -1556,6 +1583,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
             return False
+        if self._loop_think_tracker is not None:
+            self._loop_think_tracker.on_remove_request(req_idx)
         if self.pooling_runner is not None:
             self.pooling_runner.remove_request(req_idx)
         if self.pp_handler is not None:
@@ -1636,6 +1665,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
             )
             req_index = self.req_states.req_id_to_index[req_id]
+            if self._loop_think_tracker is not None:
+                self._loop_think_tracker.on_add_request(
+                    req_index, new_req_data.prefill_token_ids
+                )
             if self.adaptive_verification is not None:
                 self.adaptive_verification.add_request(req_index)
 
@@ -2225,6 +2258,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         # post_update wrote num_computed_tokens on the GPU: older snapshots are stale.
         self.req_states.nct_epoch += 1
+        if self._loop_think_tracker is not None:
+            self._loop_think_tracker.on_postprocess_sampled(
+                idx_mapping, sampled_tokens, num_sampled
+            )
 
         if defer_state_tail:
             # The model state's commits wait for flush_deferred_postprocess().
@@ -2705,15 +2742,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             model_inputs["inputs_embeds"] = None
 
             # Prepare the intermediate tensors.
-            assert intermediate_tensors is not None
+            from vllm.models.hy_v4_flash.nvidia.looped import (
+                model_receives_pass0_static_p2p,
+            )
+
             assert self.intermediate_tensors is not None
             n = input_batch.num_tokens_after_padding
-            new_tensors = {
-                k: v[:n]
-                if dummy_run
-                else v[:n].copy_(intermediate_tensors.tensors[k][:n])
-                for k, v in self.intermediate_tensors.tensors.items()
-            }
+            if model_receives_pass0_static_p2p(self.model):
+                # Pass-0 activation arrives via OP_RECV_TENSOR inside forward.
+                new_tensors = {
+                    k: v[:n]
+                    for k, v in self.intermediate_tensors.tensors.items()
+                }
+            else:
+                assert intermediate_tensors is not None
+                new_tensors = {
+                    k: v[:n]
+                    if dummy_run
+                    else v[:n].copy_(intermediate_tensors.tensors[k][:n])
+                    for k, v in self.intermediate_tensors.tensors.items()
+                }
             model_inputs["intermediate_tensors"] = IntermediateTensors(new_tensors)
             del intermediate_tensors
 
@@ -2748,63 +2796,83 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # A proven exact PP0 hit sends the
         # lookahead step's output instead of running the forward.
         look_output = None
-        if self._pp_look is not None and not dummy_run:
-            look_output = self._pp_look.reuse(self, batch_desc, smallq_identity)
-        if look_output is not None:
-            model_output = look_output
-        elif batch_desc.cg_mode == CUDAGraphMode.FULL:
-            # Use explicit cudagraph replay for FULL mode.
-            # NOTE(woosuk): Here, we don't need to pass the input tensors,
-            # because they are already copied to the CUDA graph input buffers.
-            assert self.cudagraph_manager is not None
-            self.kv_connector.pre_forward(
-                scheduler_output, input_batch, attn_metadata=attn_metadata
-            )
+        if self._loop_think_tracker is not None:
+            from vllm.models.hy_v4_flash.nvidia.looped import get_loop_inner_model
 
-            if smallq_identity:
-                model_output = self.cudagraph_manager.run_fullgraph(
-                    batch_desc, identity=smallq_identity
+            loop_inner = get_loop_inner_model(self.model)
+            loop_cfg = getattr(loop_inner, "loop_cfg", None)
+            omega_buf = getattr(loop_inner, "_loop_cd_omega_buf", None)
+            if loop_cfg is not None and omega_buf is not None:
+                self._loop_think_tracker.fill_omega_buffer(
+                    omega_buf,
+                    0.0 if dummy_run else float(loop_cfg.loop_cd_omega),
+                    bool(getattr(loop_cfg, "loop_cd_thinking", True)),
+                    input_batch,
+                    self.decode_query_len,
                 )
-            else:
-                model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
-        else:
-            # For piecewise and eager mode, just call model().
-            batch_descriptor = BatchDescriptor(
-                num_tokens=input_batch.num_tokens_after_padding,
-                has_lora=self.lora_config is not None,
-                num_active_loras=batch_desc.num_active_loras,
-            )
+        from vllm.models.hy_v4_flash.nvidia.looped import set_loop_dummy_run
 
-            with set_forward_context(
-                attn_metadata,
-                self.vllm_config,
-                num_tokens=input_batch.num_tokens_after_padding,
-                cudagraph_runtime_mode=batch_desc.cg_mode,
-                num_tokens_across_dp=dp_sync_state
-                and dp_sync_state.num_tokens_across_dp,
-                batch_descriptor=batch_descriptor,
-                ubatch_slices=ubatch_slices,
-                slot_mapping=slot_mappings_by_layer,
-                skip_compiled=skip_compiled,
-                is_padding=input_batch.is_padding,
-            ):
-                self.kv_connector.pre_forward(scheduler_output, input_batch)
-                if ubatch_state is not None:
-                    assert self.ubatch_runner is not None
-                    model_output = self.ubatch_runner.run(
-                        self.model, model_inputs, ubatch_state
-                    )
-                elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                    # Run the PIECEWISE graph (compiled PW cudagraph or breakable
-                    # cudagraph, chosen inside run_pw_graph). cg_mode is only
-                    # PIECEWISE after the cudagraph manager exists.
-                    assert self.cudagraph_manager is not None
-                    model_output = self.cudagraph_manager.run_pw_graph(
-                        self.model, model_inputs
+        set_loop_dummy_run(bool(dummy_run))
+        try:
+            if self._pp_look is not None and not dummy_run:
+                look_output = self._pp_look.reuse(self, batch_desc, smallq_identity)
+            if look_output is not None:
+                model_output = look_output
+            elif batch_desc.cg_mode == CUDAGraphMode.FULL:
+                # Use explicit cudagraph replay for FULL mode.
+                # NOTE(woosuk): Here, we don't need to pass the input tensors,
+                # because they are already copied to the CUDA graph input buffers.
+                assert self.cudagraph_manager is not None
+                self.kv_connector.pre_forward(
+                    scheduler_output, input_batch, attn_metadata=attn_metadata
+                )
+
+                if smallq_identity:
+                    model_output = self.cudagraph_manager.run_fullgraph(
+                        batch_desc, identity=smallq_identity
                     )
                 else:
-                    # Eager (NONE): call the raw model directly.
-                    model_output = self.model(**model_inputs)
+                    model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            else:
+                # For piecewise and eager mode, just call model().
+                batch_descriptor = BatchDescriptor(
+                    num_tokens=input_batch.num_tokens_after_padding,
+                    has_lora=self.lora_config is not None,
+                    num_active_loras=batch_desc.num_active_loras,
+                )
+
+                with set_forward_context(
+                    attn_metadata,
+                    self.vllm_config,
+                    num_tokens=input_batch.num_tokens_after_padding,
+                    cudagraph_runtime_mode=batch_desc.cg_mode,
+                    num_tokens_across_dp=dp_sync_state
+                    and dp_sync_state.num_tokens_across_dp,
+                    batch_descriptor=batch_descriptor,
+                    ubatch_slices=ubatch_slices,
+                    slot_mapping=slot_mappings_by_layer,
+                    skip_compiled=skip_compiled,
+                    is_padding=input_batch.is_padding,
+                ):
+                    self.kv_connector.pre_forward(scheduler_output, input_batch)
+                    if ubatch_state is not None:
+                        assert self.ubatch_runner is not None
+                        model_output = self.ubatch_runner.run(
+                            self.model, model_inputs, ubatch_state
+                        )
+                    elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
+                        # Run the PIECEWISE graph (compiled PW cudagraph or breakable
+                        # cudagraph, chosen inside run_pw_graph). cg_mode is only
+                        # PIECEWISE after the cudagraph manager exists.
+                        assert self.cudagraph_manager is not None
+                        model_output = self.cudagraph_manager.run_pw_graph(
+                            self.model, model_inputs
+                        )
+                    else:
+                        # Eager (NONE): call the raw model directly.
+                        model_output = self.model(**model_inputs)
+        finally:
+            set_loop_dummy_run(False)
 
         # The model has consumed every PLE output, so the CPU worker may reuse
         # the registered buffers for the next request.

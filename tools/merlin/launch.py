@@ -1595,7 +1595,7 @@ def _row_hy4_speed_defaults(p: dict, environ_in: dict, env: dict, notes: list[st
     row's MERLIN_COLD_EXPERTS_ADAPTIVE applies only with the cold-expert offload on
     (it moves the offload's hot rows; without one it has nothing to do)."""
     for k, v in R.row_env(p).items():
-        if k not in R.ROW_HY4_SPEED:
+        if k not in (R.ROW_HY4_SPEED + R.ROW_HY4_LOOP):
             continue
         if k == "MERLIN_COLD_EXPERTS_ADAPTIVE" and not env.get(FN_COLD_EXPERTS[0]) and k not in environ_in:
             continue
@@ -4759,6 +4759,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="the label merlin serve evaluated on these cards (default: the registry row's)")
     ap.add_argument("--p2p-probe", action="store_true",
                     help="serve the P2P-on or no-P2P twin of --profile by the cards' peer access (or P2P=on|off)")
+    ap.add_argument("--looped-ckpt", default=None,
+                    help="Looped adapter safetensors path (exports VLLM_LOOPED_CKPT)")
+    ap.add_argument("--looped-passes", type=int, default=None,
+                    help="Looped recurrent pass count T (exports VLLM_LOOPED_PASSES)")
+    ap.add_argument("--loop-cd-omega", type=float, default=None,
+                    help="LoopCD-Hidden extrapolation strength omega (exports VLLM_LOOP_CD_OMEGA)")
+    ap.add_argument("--looped-dfly-ckpt", default=None,
+                    help="Looped Hy4-Flash calibrated DFly2 safetensors path (exports VLLM_LOOPED_DFLY_CKPT)")
     ap.add_argument("rest", nargs=argparse.REMAINDER, help="[--] <checkpoint-dir> [extra vllm args]")
     a = ap.parse_args(argv)
     rest = a.rest[1:] if a.rest[:1] == ["--"] else a.rest
@@ -4792,6 +4800,30 @@ def main(argv: list[str] | None = None) -> int:
             if model not in ("flash-next", "hy4flash"):
                 raise LaunchError("--ple-store applies to Flash-Next and Hy4 Flash", 2)
             launch_env[PS.STORE_ENV] = a.ple_store
+        if a.looped_ckpt is not None:
+            if model != "hy4flash":
+                raise LaunchError("--looped-ckpt applies to Hy4 Flash", 2)
+            ckpt_abs = _abs(a.looped_ckpt, os.getcwd())
+            if not os.path.isfile(ckpt_abs):
+                raise LaunchError(f"--looped-ckpt file not found: {ckpt_abs}", 2)
+            launch_env["VLLM_LOOPED_CKPT"] = ckpt_abs
+        if a.looped_passes is not None:
+            if model != "hy4flash":
+                raise LaunchError("--looped-passes applies to Hy4 Flash", 2)
+            if a.looped_passes < 1:
+                raise LaunchError(f"--looped-passes must be >= 1, got {a.looped_passes}", 2)
+            launch_env["VLLM_LOOPED_PASSES"] = str(a.looped_passes)
+        if a.loop_cd_omega is not None:
+            if model != "hy4flash":
+                raise LaunchError("--loop-cd-omega applies to Hy4 Flash", 2)
+            launch_env["VLLM_LOOP_CD_OMEGA"] = str(a.loop_cd_omega)
+        if a.looped_dfly_ckpt is not None:
+            if model != "hy4flash":
+                raise LaunchError("--looped-dfly-ckpt applies to Hy4 Flash", 2)
+            dfly_abs = _abs(a.looped_dfly_ckpt, os.getcwd())
+            if not os.path.isfile(dfly_abs):
+                raise LaunchError(f"--looped-dfly-ckpt file not found: {dfly_abs}", 2)
+            launch_env["VLLM_LOOPED_DFLY_CKPT"] = dfly_abs
         plan = build(model, profile, ckpt, launch_env, extra, a.kv, a.checkpoint, status=a.status)
         return run(plan)
     except LaunchError as e:
