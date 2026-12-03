@@ -324,12 +324,59 @@ def _maybe_load_qsa_static_kv_scales(model: nn.Module) -> None:
     if has_explicit_extra:
         expected = set(expected_pass0)
         lcfg = getattr(inner, "loop_cfg", None)
+        core_qsa_ids: list[int] = []
+        if lcfg is not None:
+            core_qsa_ids = [
+                idx for idx in inner._qsa_layer_ids if lcfg.core_start <= idx < lcfg.core_end
+            ]
+            if lcfg.num_passes > 1:
+                for extra_idx in range(lcfg.num_passes - 1):
+                    tag = extra_pass_tag(extra_idx)
+                    for idx in core_qsa_ids:
+                        expected.add(f"{stack}.{tag}.layers.{idx}.self_attn.attn")
+
+        known_extra_tags = {extra_pass_tag(i): i for i in range(64)}
+        known_extra_by_lid: dict[int, list[tuple[int, str]]] = {idx: [] for idx in core_qsa_ids}
+        filtered_entries: dict[str, object] = {}
+        ignored_extra = 0
+        for key, val in raw_entries.items():
+            if isinstance(key, str) and key.startswith(f"{stack}.loop_pass_") and key.endswith(".self_attn.attn"):
+                rem = key[len(stack) + 1 :]
+                tag, sep_l, tail_l = rem.partition(".layers.")
+                lid_s = tail_l.split(".", 1)[0]
+                if sep_l and tag in known_extra_tags and lid_s.isdigit() and int(lid_s) in known_extra_by_lid:
+                    lid = int(lid_s)
+                    known_extra_by_lid[lid].append((known_extra_tags[tag], key))
+                    if key in expected:
+                        filtered_entries[key] = val
+                    else:
+                        ignored_extra += 1
+                    continue
+            filtered_entries[key] = val
+
+        clamped_extra = 0
         if lcfg is not None and lcfg.num_passes > 1:
             for extra_idx in range(lcfg.num_passes - 1):
                 tag = extra_pass_tag(extra_idx)
-                for idx in inner._qsa_layer_ids:
-                    if lcfg.core_start <= idx < lcfg.core_end:
-                        expected.add(f"{stack}.{tag}.layers.{idx}.self_attn.attn")
+                for idx in core_qsa_ids:
+                    ekey = f"{stack}.{tag}.layers.{idx}.self_attn.attn"
+                    if ekey in filtered_entries:
+                        continue
+                    avail = sorted(known_extra_by_lid.get(idx, ()))
+                    fallback_key = avail[-1][1] if avail else f"{layers_path}.{idx}.self_attn.attn"
+                    if fallback_key in raw_entries:
+                        filtered_entries[ekey] = raw_entries[fallback_key]
+                        clamped_extra += 1
+
+        if ignored_extra or clamped_extra:
+            logger.info(
+                "Qwen4Exp QSA: multi-T sidecar adaptation (%s) for num_passes=%d: "
+                "ignored %d unused extra-pass entries, clamped %d missing extra-pass entries",
+                path,
+                lcfg.num_passes if lcfg is not None else 1,
+                ignored_extra,
+                clamped_extra,
+            )
         if not local_qsa:
             logger.warning(
                 "Qwen4Exp QSA: this pipeline stage holds no QSA layer "
@@ -339,7 +386,11 @@ def _maybe_load_qsa_static_kv_scales(model: nn.Module) -> None:
                 path,
             )
         applied = load_qsa_static_kv_scales(
-            model, path, strict=True, expected_layer_names=expected
+            model,
+            path,
+            strict=True,
+            expected_layer_names=expected,
+            entries=filtered_entries,
         )
     else:
         if not pass0_qsa:

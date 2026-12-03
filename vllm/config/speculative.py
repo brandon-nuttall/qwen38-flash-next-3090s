@@ -37,6 +37,8 @@ else:
 
 logger = init_logger(__name__)
 
+_DRAFT_ROPE_CONTEXT_KEYS = ("max_position_embeddings", "rope_parameters", "rope_scaling")
+
 MTPModelTypes = Literal[
     "deepseek_mtp",
     "dots3_note_mtp",
@@ -1208,6 +1210,45 @@ class SpeculativeConfig:
         return hf_config
 
     @staticmethod
+    def _extract_draft_rope_dict_overrides(
+        target_hf_overrides: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Extract only RoPE/context keys from a dict ``hf_overrides``."""
+        out: dict[str, Any] = {}
+        for k in _DRAFT_ROPE_CONTEXT_KEYS:
+            if k in target_hf_overrides:
+                out[k] = copy.deepcopy(target_hf_overrides[k])
+        tc_over = target_hf_overrides.get("text_config")
+        if isinstance(tc_over, Mapping):
+            sub: dict[str, Any] = {}
+            for k in _DRAFT_ROPE_CONTEXT_KEYS:
+                if k in tc_over:
+                    sub[k] = copy.deepcopy(tc_over[k])
+            if sub:
+                out["text_config"] = sub
+        return out
+
+    @staticmethod
+    def _apply_draft_rope_dict_override(
+        rope_overrides: dict[str, Any],
+        hf_config: PreTrainedConfig,
+        transformers_mtp_overrides: dict[str, Any] | None = None,
+    ) -> PreTrainedConfig:
+        """Apply MTP normalization plus extracted target RoPE/context overrides."""
+        hf_config = SpeculativeConfig.hf_config_override(
+            hf_config, transformers_mtp_overrides
+        )
+        for k in _DRAFT_ROPE_CONTEXT_KEYS:
+            if k in rope_overrides:
+                setattr(hf_config, k, copy.deepcopy(rope_overrides[k]))
+        tc_over = rope_overrides.get("text_config")
+        if isinstance(tc_over, dict) and tc_over:
+            tc = get_hf_text_config(hf_config)
+            for k, v in tc_over.items():
+                setattr(tc, k, copy.deepcopy(v))
+        return hf_config
+
+    @staticmethod
     def _apply_composed_hf_override(
         target_hf_overrides: Callable[[PreTrainedConfig], PreTrainedConfig],
         hf_config: PreTrainedConfig,
@@ -1229,8 +1270,9 @@ class SpeculativeConfig:
         (e.g. test harnesses shrinking ``num_hidden_layers``) and must also
         reach the draft config — otherwise a draft belonging to a large
         target is instantiated at full size even when the target is shrunk.
-        Dict overrides are target-specific key patches and are not applied
-        to the draft.
+        Dict overrides propagate only RoPE/context-extension keys to the
+        draft so draft attention/MTP rotary caches match extended contexts;
+        other dict keys stay target-only.
 
         The composed override must stay picklable: the draft ``ModelConfig``
         is sent to spawned engine-core processes, so a local closure would
@@ -1239,6 +1281,16 @@ class SpeculativeConfig:
         method instead.
         """
         if not callable(target_hf_overrides):
+            if isinstance(target_hf_overrides, Mapping):
+                rope_overrides = SpeculativeConfig._extract_draft_rope_dict_overrides(
+                    target_hf_overrides
+                )
+                if rope_overrides:
+                    return functools.partial(
+                        SpeculativeConfig._apply_draft_rope_dict_override,
+                        rope_overrides,
+                        transformers_mtp_overrides=transformers_mtp_overrides,
+                    )
             return functools.partial(
                 SpeculativeConfig.hf_config_override,
                 transformers_mtp_overrides=transformers_mtp_overrides,

@@ -929,6 +929,7 @@ def load_qsa_static_kv_scales(
     strict: bool = True,
     expected_layer_names: Collection[str] | None = None,
     mtp: bool = False,
+    entries: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Load static scalar QSA K/V scales into already-loaded model layers.
 
@@ -959,11 +960,14 @@ def load_qsa_static_kv_scales(
     """
 
     path = Path(sidecar_path)
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError(f"{path} must contain a JSON object keyed by layer name")
-    # Targets ignore the optional mtp object.
-    raw = qsa_kv_scale_entries(raw, path, mtp=mtp)
+    if entries is not None:
+        raw = dict(entries)
+    else:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"{path} must contain a JSON object keyed by layer name")
+        # Targets ignore the optional mtp object.
+        raw = qsa_kv_scale_entries(raw, path, mtp=mtp)
 
     if isinstance(layers, nn.Module):
         qsa_layers = {
