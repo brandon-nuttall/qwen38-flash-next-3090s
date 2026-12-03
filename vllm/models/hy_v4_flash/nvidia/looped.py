@@ -144,7 +144,7 @@ class Hy4LoopRuntimeConfig:
     t_max: int | None = None
     ablate: bool = False
     loop_cd_omega: float = 0.0
-    loop_cd_ref: str = "prev"
+    loop_cd_ref: str = "first"
     loop_cd_rms_match: bool = True
     loop_cd_thinking: bool = True
 

@@ -568,7 +568,8 @@
     "MERLIN_HY4_MLA_OUTPUT_BUFFER": "1",
     "MERLIN_HY4_PAIR_REDUCE": "1",
     "MERLIN_HY4_FUSE_IHC": "1",
-    "VLLM_LOOPED_PASSES": "3"
+    "VLLM_LOOPED_PASSES": "3",
+    "VLLM_LOOP_CD_REF": "first"
    },
    "evidence": [
     "Looped T=3 Cross-PP [21, 21] profile for 4 x 48 GB sm_86 with LoopSegmentedCUDAGraph FULL decode."
@@ -646,7 +647,8 @@
     "MERLIN_HY4_MLA_OUTPUT_BUFFER": "1",
     "MERLIN_HY4_PAIR_REDUCE": "1",
     "MERLIN_HY4_FUSE_IHC": "1",
-    "VLLM_LOOPED_PASSES": "3"
+    "VLLM_LOOPED_PASSES": "3",
+    "VLLM_LOOP_CD_REF": "first"
    },
    "evidence": [
     "Looped T=3 Cross-PP [21, 21] profile for 4 x 48 GB sm_89 with LoopSegmentedCUDAGraph FULL decode."
@@ -716,7 +718,8 @@
     "MERLIN_HY4_INDEXER_CAST_REUSE": "1",
     "MERLIN_HY4_MLA_OUTPUT_BUFFER": "1",
     "MERLIN_HY4_FUSE_IHC": "1",
-    "VLLM_LOOPED_PASSES": "3"
+    "VLLM_LOOPED_PASSES": "3",
+    "VLLM_LOOP_CD_REF": "first"
    },
    "evidence": [
     "Looped T=3 Cross-PP [21, 21] profile for 8 x 24 GB sm_86 with 1M context."
@@ -797,7 +800,8 @@
     "MERLIN_HY4_MLA_OUTPUT_BUFFER": "1",
     "MERLIN_HY4_PAIR_REDUCE": "1",
     "MERLIN_HY4_FUSE_IHC": "1",
-    "VLLM_LOOPED_PASSES": "3"
+    "VLLM_LOOPED_PASSES": "3",
+    "VLLM_LOOP_CD_REF": "first"
    },
    "evidence": [
     "Looped T=3 Cross-PP [21, 21] profile for 4 x 24 GB sm_86."
