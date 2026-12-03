@@ -276,6 +276,7 @@ ROW_HY4_LOOP = (
     "VLLM_LOOPED_PASSES",
     "VLLM_LOOPED_ZERO_INIT",
     "VLLM_LOOP_CD_OMEGA",
+    "VLLM_LOOP_CD_REF",
 )
 # The Inkling speed word an inkling2-mini row may default on (3.0.2.3): a 0/1 engine knob, a caller's export
 # wins (NAME=0 = off). inkling2_lane applies it only where it acts (P2P on, TP2/TP4).
