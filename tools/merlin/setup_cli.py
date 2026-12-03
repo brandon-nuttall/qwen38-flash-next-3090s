@@ -1739,6 +1739,40 @@ def pull_drafter(repo: Path, a: Answers, env: dict[str, str], table: dict[str, A
     print(f"setup: DFlash2 drafter verified in {d}", flush=True)
 
 
+LOOPED_OVERLAY_LIST = "models/flash-next/looped-overlay.sha256"
+
+
+def looped_overlay_entry(table: dict[str, Any]) -> dict[str, Any]:
+    """release/download-sizes.json's pinned Flash-Next looped overlay (repo, revision, files, bytes)."""
+    ck = (table.get("looped_overlays") or {}).get("flash-next-looped")
+    if not ck or not ck.get("revision"):
+        raise SetupError("release/download-sizes.json has no pinned looped_overlays.flash-next-looped entry")
+    return ck
+
+
+def pull_looped_overlay(
+    repo: Path,
+    dest_dir: Path,
+    env: dict[str, str],
+    table: dict[str, Any],
+    rehash: bool = False,
+    runner: Callable[..., int] | None = None,
+) -> None:
+    """Pull and verify burntheheret1c/Qwen3.8-Flash-Next-W4A16-Merlin-Looped at its pinned revision."""
+    runner = runner or sh
+    ck, lst = looped_overlay_entry(table), repo / LOOPED_OVERLAY_LIST
+    if checkpoint_missing(dest_dir, lst):
+        hf = hf_tool(repo, env, runner)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        rc = hf_download(hf, ck["repo"], ck["revision"], dest_dir, env, runner)
+        if rc != 0:
+            raise SetupError(f"hf download of looped overlay failed (rc {rc}); re-run setup to resume")
+    ok, bad = verify_checkpoint(dest_dir, lst, model="flash-next-looped", rehash=rehash)
+    if not ok:
+        raise SetupError(f"Looped overlay verification failed in {dest_dir}:\n  " + "\n  ".join(bad))
+    print(f"setup: looped overlay verified in {dest_dir}", flush=True)
+
+
 def dflash2_qualified(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> bool:
     """A Flash-Next-family layout whose every server row has a qualified DFlash2 geometry (serve.dflash2)."""
     if not fn_family(a.model):

@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import looped_overlay as LO  # noqa: E402
 import native_build as NB  # noqa: E402
 import ple_store as PS  # noqa: E402
 import registry as R  # noqa: E402
@@ -232,6 +233,7 @@ class Plan:
     topo: dict[str, Any] = field(default_factory=dict)  # Flash-Next: AUTO_TOPO decision inputs
     caller_env: dict[str, str] = field(default_factory=dict)  # the environment as the caller gave it
     engram: str | None = None  # Hy4 Flash: the Engram table variant served (fp8 or bf16, the ENGRAM knob)
+    looped_overlay: dict[str, Any] | None = None  # Flash-Next: pinned HF looped overlay spec/paths
 
     @property
     def family(self) -> str:
@@ -1922,6 +1924,27 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     env["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "0"
     files: list[tuple[str, str]] = []
     scales_recipe: str | None = None
+    overlay_resolved: dict[str, Any] | None = None
+    overlay_spec = p.get("looped_overlay")
+    if (
+        isinstance(overlay_spec, dict)
+        and (environ_in.get("VLLM_LOOPED_ZERO_INIT") or "").strip() != "1"
+        and not (environ_in.get("VLLM_LOOPED_CKPT") or "").strip()
+    ):
+        try:
+            overlay_resolved = LO.resolve_looped_overlay(overlay_spec, ckpt, cache_root, repo, environ_in)
+        except ValueError as e:
+            raise LaunchError(str(e), 2) from None
+        env["VLLM_LOOPED_CKPT"] = overlay_resolved["adapters"]
+        files.append((overlay_resolved["adapters"], f"looped adapter overlay missing: {overlay_resolved['adapters']}"))
+        if spec_method == "mtp" and not (environ_in.get("VLLM_LOOPED_MTP_CKPT") or "").strip():
+            env["VLLM_LOOPED_MTP_CKPT"] = overlay_resolved["mtp"]
+            files.append((overlay_resolved["mtp"], f"looped MTP overlay missing: {overlay_resolved['mtp']}"))
+        notes.append(
+            f"note: looped_overlay {overlay_resolved['repo']}@{overlay_resolved['revision'][:12]} "
+            f"-> {overlay_resolved['target_dir']} "
+            f"({'cached' if overlay_resolved['cached'] else 'will download on boot'})"
+        )
     # Froggeric v22.5 on every Qwen profile: it accepts non-leading system messages, so /v1/messages
     # keeps a coding agent's per-turn notes in place (the checkpoint template refuses them and vLLM merges them into the
     # leading prompt, which breaks the prefix cache). CHAT_TEMPLATE overrides; empty serves the checkpoint's own template.
@@ -1933,16 +1956,22 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         files.append((tpl, f"chat template missing: {tpl} (CHAT_TEMPLATE=<path>, or CHAT_TEMPLATE= for the checkpoint's own)"))
     reasoning_args, tool_args = _parsers(env, "qwen3", "qwen3_coder", notes)
     if fp8:
-        # SCALES wins; then the checkpoint's own sidecar (a variant ships its scales with its weights); then the recipe's
+        # SCALES wins; then the resolved looped overlay's QSA sidecar; then the checkpoint's own sidecar; then the recipe's
         own = Path(ckpt) / CKPT_SCALES
-        if not env.get("SCALES") and own.is_file():
-            notes.append(f"note: FP8 KV scales from the checkpoint: {own.as_posix()}")
-        scales = env.get("SCALES") or (own.as_posix() if own.is_file() else
-                                       f"{root}/{ck['scales']}" if ck else f"{here}/{base['scales']}")
-        env["VLLM_QSA_KV_SCALES"] = scales
-        # the recipe's scales were calibrated on its own weights: host_phase checks the directory is that checkpoint
-        scales_recipe = None if env.get("SCALES") or own.is_file() else checkpoint
-        files.append((scales, f"scales sidecar missing: {scales} (without it FP8 KV runs at scale 1.0)"))
+        if not env.get("SCALES") and overlay_resolved is not None:
+            scales = overlay_resolved["scales"]
+            env["VLLM_QSA_KV_SCALES"] = scales
+            scales_recipe = None
+            files.append((scales, f"looped scales sidecar missing: {scales} (without it FP8 KV runs at scale 1.0)"))
+        else:
+            if not env.get("SCALES") and own.is_file():
+                notes.append(f"note: FP8 KV scales from the checkpoint: {own.as_posix()}")
+            scales = env.get("SCALES") or (own.as_posix() if own.is_file() else
+                                           f"{root}/{ck['scales']}" if ck else f"{here}/{base['scales']}")
+            env["VLLM_QSA_KV_SCALES"] = scales
+            # the recipe's scales were calibrated on its own weights: host_phase checks the directory is that checkpoint
+            scales_recipe = None if env.get("SCALES") or own.is_file() else checkpoint
+            files.append((scales, f"scales sidecar missing: {scales} (without it FP8 KV runs at scale 1.0)"))
     env["VLLM_CACHE_ROOT"] = cache_root
     warm_args: list[str] = []
     if warm == "1":
@@ -2066,7 +2095,7 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
                      "Flash-Next checkpoint (--mamba-ssm-cache-dtype float32), not the bf16 model-dtype fallback")
     plan = Plan("flash-next", checkpoint, p, ckpt, env, args, extra, repo, venv, tree, cache_root,
                 R.label_text(reg, p), p2p_mode, notes=notes, files=files,
-                scales_recipe=scales_recipe)
+                scales_recipe=scales_recipe, looped_overlay=overlay_resolved)
     plan.topo = {"on": topo_on, "strict": auto_topo == "strict", "platform_env": platform_env, "here": here}
     plan.caller_env = dict(environ_in)
     plan.notes += [f"WARNING: {w}" for w in dflash2_override_warnings(p, environ_in)]
@@ -4091,6 +4120,11 @@ def host_phase(plan: Plan) -> None:
         marker = plan.profile.get("checkpoint") and R.load_registry("flash-next")["checkpoints"][plan.profile["checkpoint"]].get("checkpoint_marker")
         if marker and not os.path.isfile(os.path.join(plan.ckpt, marker)):
             raise LaunchError(f"wrong checkpoint: missing {marker} in {plan.ckpt}", 1)
+        if plan.looped_overlay:
+            try:
+                LO.ensure_looped_overlay(plan.looped_overlay, plan.caller_env)
+            except (RuntimeError, OSError) as e:
+                raise LaunchError(str(e), 1) from None
         ple = check_ple_table(plan.ckpt, plan.caller_env, plan.checkpoint)
         check_ple_store(plan, ple)
         check_scales_provenance(plan)

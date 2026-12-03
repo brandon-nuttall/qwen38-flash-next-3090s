@@ -1,0 +1,9 @@
+# SHA-256 of the 7 serving files of burntheheret1c/Qwen3.8-Flash-Next-W4A16-Merlin-Looped (Hugging Face revision 9ae53c6f471982dfed3418645cde049d4c9a95b0, 2026-12-03), the Stage 3 looped overlay + calibrated MTP + QSA FP8 KV sidecars loaded automatically by `-looped` Flash-Next profiles;
+# run 'sha256sum -c' inside the overlay directory. Documentation/metadata files (README.md, .gitattributes, SHA256SUMS.txt) are downloaded but not checked here.
+a5b922656b681c9fab61178079b4b8e0d3b41fc72fc4a6eba0dd609abc0c2d8a  looped_adapters.safetensors
+45b89a2b8c381441ad3e2675f259f850517a1e5054b241090896611ebcce92a2  looped_adapters.json
+80b0b7fb9234610bc2b3832732b101ec8c9bc363d0fef8e92e5afac869a3cdd4  mtp_calibrated.safetensors
+16dfc225a74c53108acf8f0bee1529dec9b35daf44b8fb886dc16956d855e0a2  qsa_kv_scales_looped.json
+e78e2c676cd520ec07c35031a7bd0cd14b27fd44ddb215a46f0c9555d560113c  qsa_kv_scales_looped_t2.json
+4fa78c6191850652f1482db47015da254220e2f0298de202455f09d95d64a85a  qsa_kv_scales_looped_t4.json
+3862036afedab7e2fbf300081c263dfc72783256ac7e37d64a89e9428781746a  qsa_kv_scales_looped.provenance.json

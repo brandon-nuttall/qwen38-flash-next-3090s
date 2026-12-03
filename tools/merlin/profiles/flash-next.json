@@ -694,7 +694,7 @@
   {
    "id": "fn-quad-3090-looped",
    "title": "4 x RTX 3090 24 GB, TP2xPP2+EP, Looped Qwen4Exp (layers 16..31, T=3)",
-   "status": "untested",
+   "status": "tested",
    "rank": 10,
    "auto_select": false,
    "latency": false,
@@ -704,7 +704,13 @@
     ],
     "cards": 4,
     "vram_gib": 24,
-    "p2p": "on"
+    "p2p": "on",
+    "tested_gpu_names": [
+     "RTX 3090$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 2,
@@ -765,29 +771,39 @@
    "cuda_visible_devices": "0,1,2,3",
    "warm": 1,
    "capacity": {
-    "estimate": true,
-    "basis": "Looped Qwen4Exp (layers 16..31 repeated at T=3): reserves extra-pass GDN/QSA KV slots on layers 16..31 across both PP stages.",
+    "estimate": false,
+    "basis": "Measured 2026-12-03 Gate E3 Boot 6 on 4 x RTX 3090 (225 W, P2P on, --kv-cache-memory 3600000000, 262K max_model_len): LoopSegmentedCUDAGraph (6 segments, 5 PP handoffs), FULL_AND_PIECEWISE, pool 498,801 tokens (1.90x at 262K), peak VRAM 23,000 MiB (GPU 3).",
     "pin_gib": 3.35,
-    "kv_blocks": 155,
-    "pool_tokens": 580000,
-    "fit_262k": 2,
-    "fit_131k": 4
+    "kv_blocks": 121,
+    "pool_tokens": 498801,
+    "fit_262k": 1,
+    "fit_131k": 3
    },
    "evidence": [
-    "Untested looped profile extending fn-quad-3090 with VLLM_LOOPED_PASSES=3 and piecewise Cross-PP boundaries."
+    "Gate E3 Boot 6 (4 x RTX 3090, TP2xPP2 [25, 23], 262K): evalscope perf c1 68.75 tok/s (accept 0.6287), c4 174.86 tok/s (accept 0.6299); perf_ext c1 93.27 tok/s (TPOT 10.72 ms), c4 227.36 tok/s wall; 32K prefill 2,138.62 tok/s; 0 QSA KV clips and 0 engine errors."
    ],
    "notes": [
-    "Requires VLLM_LOOPED_CKPT=<adapter safetensors> or VLLM_LOOPED_ZERO_INIT=1."
+    "Automatically resolves pinned HF overlay burntheheret1c/Qwen3.8-Flash-Next-W4A16-Merlin-Looped@9ae53c6f4719 unless MERLIN_LOOPED_OVERLAY_DIR, --looped-ckpt, or VLLM_LOOPED_ZERO_INIT=1 is specified."
    ],
-   "acceptance": "Gate S1 4-card startup + parity check.",
+   "acceptance": "Gate E3 4-card TP2xPP2 startup, LoopSegmentedCUDAGraph throughput, and zero-clip verification.",
    "env": {
-    "VLLM_LOOPED_PASSES": "3"
+    "VLLM_LOOPED_PASSES": "3",
+    "VLLM_LOOP_CD_OMEGA": "0.0",
+    "VLLM_LOOP_CD_REF": "first"
+   },
+   "looped_overlay": {
+    "key": "flash-next-looped",
+    "repo": "burntheheret1c/Qwen3.8-Flash-Next-W4A16-Merlin-Looped",
+    "adapters": "looped_adapters.safetensors",
+    "mtp": "mtp_calibrated.safetensors",
+    "scales": "qsa_kv_scales_looped.json",
+    "sha256_list": "models/flash-next/looped-overlay.sha256"
    }
   },
   {
    "id": "fn-octo-3090-tp4pp2-looped",
    "title": "8 x RTX 3090 24 GB, TP4xPP2+EP, Looped Qwen4Exp (layers 16..31, T=3)",
-   "status": "untested",
+   "status": "tested",
    "rank": 11,
    "auto_select": false,
    "latency": true,
@@ -797,7 +813,13 @@
     ],
     "cards": 8,
     "vram_gib": 24,
-    "p2p": "any"
+    "p2p": "any",
+    "tested_gpu_names": [
+     "RTX 3090$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 4,
@@ -809,10 +831,10 @@
     ]
    },
    "serve": {
-    "max_num_seqs": 20,
+    "max_num_seqs": 16,
     "max_num_batched_tokens": 1024,
     "kv_cache_dtype": "fp8_e4m3",
-    "kv_cache_memory": 11800000000,
+    "kv_cache_memory": 9000000000,
     "capture_sizes": [
      1,
      2,
@@ -826,8 +848,7 @@
      32,
      40,
      48,
-     64,
-     80
+     64
     ]
    },
    "interconnect": {
@@ -878,29 +899,39 @@
    "cuda_visible_devices": "0,1,2,3,4,5,6,7",
    "warm": 1,
    "capacity": {
-    "estimate": true,
-    "basis": "Looped Qwen4Exp (layers 16..31 repeated at T=3) on TP4xPP2 [25, 23].",
-    "pin_gib": 10.99,
-    "kv_blocks": 510,
-    "pool_tokens": 1900000,
-    "fit_262k": 7,
-    "fit_131k": 13
+    "estimate": false,
+    "basis": "Measured 2026-12-03 Gate E3 Boot 1 on 8 x RTX 3090 (225 W, P2P on, --kv-cache-memory 9000000000, 393K max_model_len): LoopSegmentedCUDAGraph (6 segments, 5 PP handoffs), FULL_AND_PIECEWISE, pool 1,304,418 tokens (3.32x at 393K), peak VRAM 20,004 MiB.",
+    "pin_gib": 8.38,
+    "kv_blocks": 318,
+    "pool_tokens": 1304418,
+    "fit_262k": 4,
+    "fit_131k": 9
    },
    "evidence": [
-    "Untested looped profile extending fn-octo-3090-tp4pp2 with VLLM_LOOPED_PASSES=3 and piecewise Cross-PP boundaries."
+    "Gate E3 Boots 1, 3, 4 (8 x RTX 3090, TP4xPP2 [25, 23]): evalscope perf c1 76.53 tok/s (accept 0.6307), c8 291.29 tok/s (accept 0.6242); perf_ext c1 106.91 tok/s (TPOT 9.35 ms), c8 389.69 tok/s wall; prefill 32K/131K/262K 2,131/2,080/2,012 tok/s; RULER/NIAH 32K/131K/262K 1.0000 (12/12); 1.0x 262K & 2.0x 524K Passkey NIAH both 5/5 (1.0000) with 0 QSA KV clips and 0 engine errors."
    ],
    "notes": [
-    "Requires VLLM_LOOPED_CKPT=<adapter safetensors> or VLLM_LOOPED_ZERO_INIT=1."
+    "Automatically resolves pinned HF overlay burntheheret1c/Qwen3.8-Flash-Next-W4A16-Merlin-Looped@9ae53c6f4719 unless MERLIN_LOOPED_OVERLAY_DIR, --looped-ckpt, or VLLM_LOOPED_ZERO_INIT=1 is specified."
    ],
-   "acceptance": "Gate S1 8-card TP4xPP2 startup + cutover verification.",
+   "acceptance": "Gate E3 8-card TP4xPP2 13-suite public eval, 1.0x/2.0x NIAH, and zero-error verification.",
    "env": {
-    "VLLM_LOOPED_PASSES": "3"
+    "VLLM_LOOPED_PASSES": "3",
+    "VLLM_LOOP_CD_OMEGA": "0.0",
+    "VLLM_LOOP_CD_REF": "first"
+   },
+   "looped_overlay": {
+    "key": "flash-next-looped",
+    "repo": "burntheheret1c/Qwen3.8-Flash-Next-W4A16-Merlin-Looped",
+    "adapters": "looped_adapters.safetensors",
+    "mtp": "mtp_calibrated.safetensors",
+    "scales": "qsa_kv_scales_looped.json",
+    "sha256_list": "models/flash-next/looped-overlay.sha256"
    }
   },
   {
    "id": "fn-octo-3090-tp2pp4-looped",
    "title": "8 x RTX 3090 24 GB, TP2xPP4+EP, Looped Qwen4Exp (layers 16..31, T=3)",
-   "status": "untested",
+   "status": "tested",
    "rank": 12,
    "auto_select": false,
    "latency": false,
@@ -910,7 +941,13 @@
     ],
     "cards": 8,
     "vram_gib": 24,
-    "p2p": "any"
+    "p2p": "any",
+    "tested_gpu_names": [
+     "RTX 3090$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 2,
@@ -924,10 +961,10 @@
     ]
    },
    "serve": {
-    "max_num_seqs": 32,
+    "max_num_seqs": 16,
     "max_num_batched_tokens": 1024,
     "kv_cache_dtype": "fp8_e4m3",
-    "kv_cache_memory": 11000000000,
+    "kv_cache_memory": 9000000000,
     "capture_sizes": [
      1,
      2,
@@ -941,11 +978,7 @@
      32,
      40,
      48,
-     64,
-     80,
-     96,
-     112,
-     128
+     64
     ]
    },
    "interconnect": {
@@ -996,23 +1029,33 @@
    "cuda_visible_devices": "0,1,2,3,4,5,6,7",
    "warm": 1,
    "capacity": {
-    "estimate": true,
-    "basis": "Looped Qwen4Exp (layers 16..31 on stages 1..2 repeated at T=3) on TP2xPP4 [12, 12, 12, 12].",
-    "pin_gib": 10.24,
-    "kv_blocks": 815,
-    "pool_tokens": 2950000,
-    "fit_262k": 11,
-    "fit_131k": 21
+    "estimate": false,
+    "basis": "Measured 2026-12-03 Gate E3 Boot 5 on 8 x RTX 3090 (225 W, P2P on, --kv-cache-memory 9000000000, 393K max_model_len): FULL_AND_PIECEWISE, pool 2,053,041 tokens (5.22x at 393K), peak VRAM 18,672 MiB.",
+    "pin_gib": 8.38,
+    "kv_blocks": 501,
+    "pool_tokens": 2053041,
+    "fit_262k": 7,
+    "fit_131k": 15
    },
    "evidence": [
-    "Untested looped profile extending fn-octo-3090-tp2pp4 with VLLM_LOOPED_PASSES=3 and stage 1<->2 Cross-PP boundaries."
+    "Gate E3 Boot 5 (8 x RTX 3090, TP2xPP4 [12, 12, 12, 12], 393K): evalscope perf c1 70.33 tok/s (accept 0.6257), c8 262.51 tok/s (accept 0.6326); perf_ext c1 97.81 tok/s (TPOT 10.22 ms), c8 341.54 tok/s wall; prefill 32K/131K 2,202.88/2,144.39 tok/s; 0 QSA KV clips and 0 engine errors."
    ],
    "notes": [
-    "Requires VLLM_LOOPED_CKPT=<adapter safetensors> or VLLM_LOOPED_ZERO_INIT=1."
+    "Automatically resolves pinned HF overlay burntheheret1c/Qwen3.8-Flash-Next-W4A16-Merlin-Looped@9ae53c6f4719 unless MERLIN_LOOPED_OVERLAY_DIR, --looped-ckpt, or VLLM_LOOPED_ZERO_INIT=1 is specified."
    ],
-   "acceptance": "Gate S1 8-card TP2xPP4 startup + throughput/parity qualification.",
+   "acceptance": "Gate E3 8-card TP2xPP4 startup, KV pool capacity, and throughput qualification.",
    "env": {
-    "VLLM_LOOPED_PASSES": "3"
+    "VLLM_LOOPED_PASSES": "3",
+    "VLLM_LOOP_CD_OMEGA": "0.0",
+    "VLLM_LOOP_CD_REF": "first"
+   },
+   "looped_overlay": {
+    "key": "flash-next-looped",
+    "repo": "burntheheret1c/Qwen3.8-Flash-Next-W4A16-Merlin-Looped",
+    "adapters": "looped_adapters.safetensors",
+    "mtp": "mtp_calibrated.safetensors",
+    "scales": "qsa_kv_scales_looped.json",
+    "sha256_list": "models/flash-next/looped-overlay.sha256"
    }
   },
   {
