@@ -578,6 +578,84 @@
    ]
   },
   {
+   "id": "hy4flash-4x48g-tp2pp2-sm89-looped",
+   "title": "Looped Hy4 Flash W4A16 on 4 x 48 GB sm_89, TP2 x PP2 + EP, DCP2, T=3 Cross-PP",
+   "status": "untested",
+   "auto_select": false,
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 4,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": true,
+    "partition": [
+     21,
+     21
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 2,
+    "decode_context_parallel_size": 2,
+    "cp_kv_cache_interleave_size": 64,
+    "block_size": 64,
+    "kv_cache_dtype": "fp8_ds_mla",
+    "kv_cache_memory": 20800000000,
+    "pin_vram_gib": 44,
+    "dfly_spec": {
+     "use_local_argmax_reduction": true
+    },
+    "max_num_seqs": 16,
+    "max_num_batched_tokens": 1024,
+    "long_prefill_token_threshold": 0,
+    "max_model_len": 262144
+   },
+   "capacity": {
+    "estimate": true,
+    "basis": "Looped T=3 Cross-PP [21, 21] on 4 x 48 GB sm_89 (core L9..24, core_end=25 preserving DFly2 source layers 25,29,33,37,41 single-pass on PP1): ~5.3M KV pool tokens at 20.8 GB KV pin within 44 GiB VRAM cap."
+   },
+   "env": {
+    "MERLIN_HY4_INDEXER_FAST": "1",
+    "MERLIN_HY4_SWA_WINDOW_REUSE": "1",
+    "MERLIN_LATENT_IPC": "1",
+    "MERLIN_HY4_DFLY_GRAPHS": "1",
+    "MERLIN_HY4_INDEXER_SELECT": "1",
+    "MERLIN_HY4_ENGRAM_EPILOGUE": "1",
+    "MERLIN_HY4_ENGRAM_LOOKUP_NORM": "1",
+    "MERLIN_HY4_ATTN_GATE": "1",
+    "MERLIN_HY4_DFLY_SKIP_UNUSED_CLEAR": "1",
+    "MERLIN_HY4_ADAPTIVE_GATHER_COPY": "1",
+    "MERLIN_HY4_SNAPSHOT_GATHER_COPY": "1",
+    "MERLIN_HY4_DCP_IPC": "1",
+    "MERLIN_HY4_DCP_IPC_INDEXER": "1",
+    "MERLIN_HY4_ENGRAM_EARLY": "1",
+    "MERLIN_HY4_BF16_GEMM": "1",
+    "MERLIN_HY4_GATE_FP32": "1",
+    "MERLIN_HY4_SELECT_TOPK_UNSORTED": "1",
+    "MERLIN_HY4_INDEXER_CAST_REUSE": "1",
+    "MERLIN_HY4_ENGRAM_QUERY_PACK": "1",
+    "MERLIN_HY4_MLA_OUTPUT_BUFFER": "1",
+    "MERLIN_HY4_PAIR_REDUCE": "1",
+    "MERLIN_HY4_FUSE_IHC": "1",
+    "VLLM_LOOPED_PASSES": "3"
+   },
+   "evidence": [
+    "Looped T=3 Cross-PP [21, 21] profile for 4 x 48 GB sm_89 with LoopSegmentedCUDAGraph FULL decode."
+   ],
+   "notes": [
+    "Core L9..24 (core_end=25) keeps all 5 DFly2 KV/index source layers single-pass in Coda on PP1; Pass-0 FlashEngram.prepare cached across passes; IPC collectives auto-fallback to NCCL if PCIe P2P is absent."
+   ]
+  },
+  {
    "id": "hy4flash-octo-3090-looped",
    "title": "Looped Hy4 Flash: 8 x RTX 3090 24 GB, TP4 x PP2 + EP, DCP2, T=3 Cross-PP, 1M context",
    "status": "untested",

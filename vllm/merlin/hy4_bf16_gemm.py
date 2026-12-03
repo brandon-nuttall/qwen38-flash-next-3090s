@@ -123,8 +123,8 @@ def inert_reason():
     if not torch.cuda.is_available() or torch.version.hip is not None:
         return "no NVIDIA CUDA device"
     capability = torch.cuda.get_device_capability()
-    if capability != (8, 6):
-        return f"the device is sm_{capability[0]}{capability[1]}, not sm_86"
+    if capability not in ((8, 6), (8, 9)):
+        return f"the device is sm_{capability[0]}{capability[1]}, not sm_86/sm_89"
     tp_size = get_tensor_model_parallel_world_size()
     if tp_size != 2:
         return f"TP is {tp_size}, not 2"

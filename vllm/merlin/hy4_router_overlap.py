@@ -105,8 +105,8 @@ def stand_down_reason(owner):
     if torch.version.hip is not None:
         return "HIP device is not supported"
     capability = torch.cuda.get_device_capability(down.weight.device)
-    if capability != (8, 6):
-        return f"the device is sm_{capability[0]}{capability[1]}, not sm_86"
+    if capability not in ((8, 6), (8, 9)):
+        return f"the device is sm_{capability[0]}{capability[1]}, not sm_86/sm_89"
     return None
 
 
