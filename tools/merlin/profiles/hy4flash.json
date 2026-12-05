@@ -543,7 +543,6 @@
    },
    "capacity": {
     "estimate": true,
-    "kv_blocks": 45038,
     "pool_tokens": 5300000,
     "fit_131k": 38,
     "fit_262k": 20,
@@ -626,7 +625,6 @@
    },
    "capacity": {
     "estimate": true,
-    "kv_blocks": 45038,
     "pool_tokens": 5300000,
     "fit_131k": 38,
     "fit_262k": 20,
@@ -708,7 +706,6 @@
    },
    "capacity": {
     "estimate": true,
-    "kv_blocks": 41574,
     "pool_tokens": 2250000,
     "fit_131k": 16,
     "fit_262k": 8,
@@ -783,7 +780,6 @@
    },
    "capacity": {
     "estimate": true,
-    "kv_blocks": 3031,
     "pool_tokens": 356000,
     "fit_131k": 2,
     "fit_262k": 1,
