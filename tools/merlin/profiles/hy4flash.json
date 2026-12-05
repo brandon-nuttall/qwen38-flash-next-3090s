@@ -543,6 +543,10 @@
    },
    "capacity": {
     "estimate": true,
+    "kv_blocks": 45038,
+    "pool_tokens": 5300000,
+    "fit_131k": 38,
+    "fit_262k": 20,
     "basis": "Looped T=3 Cross-PP [21, 21] (core L9..24, core_end=25 preserving DFly2 source layers 25,29,33,37,41 single-pass on PP1): PP0 holds 5 Pass-0 + 6 extra-pass = 11 sparse MLA/IndexPool layers (~5.3M KV pool tokens at 20.8 GB KV pin within 44 GiB VRAM cap)."
    },
    "env": {
@@ -622,6 +626,10 @@
    },
    "capacity": {
     "estimate": true,
+    "kv_blocks": 45038,
+    "pool_tokens": 5300000,
+    "fit_131k": 38,
+    "fit_262k": 20,
     "basis": "Looped T=3 Cross-PP [21, 21] on 4 x 48 GB sm_89 (core L9..24, core_end=25 preserving DFly2 source layers 25,29,33,37,41 single-pass on PP1): ~5.3M KV pool tokens at 20.8 GB KV pin within 44 GiB VRAM cap."
    },
    "env": {
@@ -700,6 +708,10 @@
    },
    "capacity": {
     "estimate": true,
+    "kv_blocks": 41574,
+    "pool_tokens": 2250000,
+    "fit_131k": 16,
+    "fit_262k": 8,
     "basis": "8 x 24 GB TP4 x PP2 x DCP2 with 100% resident EP4 experts and T=3 Cross-PP [21, 21] core L9..24: 9.6 GB KV pin supports >2.2M KV pool tokens (2 x 1M sessions) while preserving DFly2 K=3 on PP1."
    },
    "env": {
@@ -771,6 +783,10 @@
    },
    "capacity": {
     "estimate": true,
+    "kv_blocks": 3031,
+    "pool_tokens": 356000,
+    "fit_131k": 2,
+    "fit_262k": 1,
     "basis": "4 x 24 GB TP2 x PP2 x DCP2 with PP1 cold experts and T=3 Cross-PP [21, 21] core L9..24 at 1.4 GB KV pin."
    },
    "env": {
