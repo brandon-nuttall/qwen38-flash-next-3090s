@@ -9,57 +9,77 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 # (M, N, K) -> deterministic split-K count. None explicitly selects stock.
-# The table is deliberately finite: M=1, larger M, vocab, FP32 and quantized
+# The table is deliberately finite: M=1, larger M (>32), vocab, FP32 and quantized
 # methods are not candidates. Delete a failing row or set its value to None.
 # Qualification on RTX 3090 (sm_86 GA102): real captures M in (4, 6) + TP4 &
-# M in (4, 6, 8, 12, 16) CUDA-graph sweeps (68-SM and 82-SM utilization
-# checked). A row stays only if it passes the FP32 strict error bar and beats
-# stock cuBLAS; None runs stock. "# bar": failed the accuracy bar.
-# "# slower": passed accuracy but slower than stock.
+# M in (4, 6, 8, 12, 16, 24, 32) CUDA-graph sweeps (68-SM and 82-SM utilization
+# checked; M=24, 32 use BM=32). A row stays only if it passes the FP32 strict
+# error bar and beats stock cuBLAS; None runs stock. "# bar": failed the accuracy
+# bar. "# slower": passed accuracy but slower than stock.
 LINEAR_ROUTES = {
     # routed_expert_down_proj & TP2 shared_experts.gate_up_proj
     (4, 1536, 3072): 12, (6, 1536, 3072): None, (8, 1536, 3072): 8,
     (12, 1536, 3072): None, (16, 1536, 3072): None,  # M=6 bar; M>=12 marginal/slower
-    # routed_expert_up_proj: bar
+    (24, 1536, 3072): 12, (32, 1536, 3072): None,  # M=24 +7.3%; M=32 slower
+    # routed_expert_up_proj: bar / slower
     (4, 3072, 1536): None, (6, 3072, 1536): None, (8, 3072, 1536): None,
     (12, 3072, 1536): None, (16, 3072, 1536): None,
-    # TP4 shared_experts.gate_up_proj (strict max_err_ratio 0.55..0.68, +15..21%)
+    (24, 3072, 1536): None, (32, 3072, 1536): None,
+    # TP4 shared_experts.gate_up_proj (strict maxR<=1.00, +15..57%)
     (4, 768, 3072): 16, (6, 768, 3072): 16, (8, 768, 3072): 16,
     (12, 768, 3072): 16, (16, 768, 3072): 16,
-    # TP4 shared_experts.down_proj (+14..20%)
+    (24, 768, 3072): 16, (32, 768, 3072): 8,
+    # TP4 shared_experts.down_proj (+14..20%; M>=24 slower)
     (4, 3072, 384): 12, (6, 3072, 384): 4, (8, 3072, 384): 4,
     (12, 3072, 384): 4, (16, 3072, 384): 1,
-    # TP2 shared_experts.down_proj: bar
+    (24, 3072, 384): None, (32, 3072, 384): None,
+    # TP2 shared_experts.down_proj: bar / slower
     (4, 3072, 768): None, (6, 3072, 768): None, (8, 3072, 768): None,
     (12, 3072, 768): None, (16, 3072, 768): None,
-    # q_a_proj: slower on real captures
+    (24, 3072, 768): None, (32, 3072, 768): None,
+    # q_a_proj: M<=16 slower; M=24,32 +27..31%
     (4, 1024, 3072): None, (6, 1024, 3072): None, (8, 1024, 3072): None,
     (12, 1024, 3072): None, (16, 1024, 3072): None,
-    # kv_a_proj_with_mqa (strict max_err_ratio 0.62..0.70, +31..36%)
+    (24, 1024, 3072): 12, (32, 1024, 3072): 12,
+    # kv_a_proj_with_mqa (strict maxR<=0.70, +23..35%)
     (4, 576, 3072): 16, (6, 576, 3072): 16, (8, 576, 3072): 16,
     (12, 576, 3072): 16, (16, 576, 3072): 16,
+    (24, 576, 3072): 16, (32, 576, 3072): 16,
     # indexer.query_projection: bar
     (4, 2048, 1024): None, (6, 2048, 1024): None, (8, 2048, 1024): None,
     (12, 2048, 1024): None, (16, 2048, 1024): None,
-    # indexer.token_key_projection (strict max_err_ratio 0.65..0.81, +15..16%)
+    (24, 2048, 1024): None, (32, 2048, 1024): None,
+    # indexer.token_key_projection (strict maxR<=0.81, +15..26%)
     (4, 128, 3072): 24, (6, 128, 3072): 24, (8, 128, 3072): 24,
     (12, 128, 3072): 24, (16, 128, 3072): 24,
-    # indexer.head_weight_projection (+77..79%)
+    (24, 128, 3072): 24, (32, 128, 3072): 24,
+    # indexer.head_weight_projection (+17..79%)
     (4, 16, 3072): 24, (6, 16, 3072): 24, (8, 16, 3072): 24,
     (12, 16, 3072): 24, (16, 16, 3072): 24,
+    (24, 16, 3072): 24, (32, 16, 3072): 24,
 }
 # (heads, M, N, K), logical [heads,M,K] @ [heads,K,N].
 BMM_ROUTES = {
-    # TP4 q_absorb (+55..56%) and TP2 q_absorb (+19..40%)
+    # TP4+DCP2 q_absorb (H=8, +33..39%), TP4 (H=16, +50..56%), TP2 (H=32, +12..40%)
+    (8, 4, 512, 192): 1, (8, 6, 512, 192): 1, (8, 8, 512, 192): 1,
+    (8, 12, 512, 192): 1, (8, 16, 512, 192): 1,
+    (8, 24, 512, 192): 1, (8, 32, 512, 192): 1,
     (16, 4, 512, 192): 1, (16, 6, 512, 192): 1, (16, 8, 512, 192): 1,
     (16, 12, 512, 192): 1, (16, 16, 512, 192): 1,
+    (16, 24, 512, 192): 1, (16, 32, 512, 192): 1,
     (32, 4, 512, 192): 1, (32, 6, 512, 192): 1, (32, 8, 512, 192): 1,
     (32, 12, 512, 192): 1, (32, 16, 512, 192): 1,
-    # TP4 o_proj_absorb: bar; TP2 o_proj_absorb: slower
+    (32, 24, 512, 192): 1, (32, 32, 512, 192): 1,
+    # TP4+DCP2 o_proj_absorb (H=8, +8..28%); TP4: bar/slower; TP2: slower
+    (8, 4, 256, 512): 4, (8, 6, 256, 512): 4, (8, 8, 256, 512): 4,
+    (8, 12, 256, 512): 4, (8, 16, 256, 512): 4,
+    (8, 24, 256, 512): 4, (8, 32, 256, 512): 4,
     (16, 4, 256, 512): None, (16, 6, 256, 512): None, (16, 8, 256, 512): None,
     (16, 12, 256, 512): None, (16, 16, 256, 512): None,
+    (16, 24, 256, 512): None, (16, 32, 256, 512): None,
     (32, 4, 256, 512): None, (32, 6, 256, 512): None, (32, 8, 256, 512): None,
     (32, 12, 256, 512): None, (32, 16, 256, 512): None,
+    (32, 24, 256, 512): None, (32, 32, 256, 512): None,
 }
 SUFFIXES = (
     ".routed_expert_down_proj", ".routed_expert_up_proj",

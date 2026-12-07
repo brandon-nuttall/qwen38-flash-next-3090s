@@ -58,35 +58,44 @@ class Hy4Bf16GemmTests(unittest.TestCase):
     def test_route_table_invariants_and_rejected_shapes(self) -> None:
         for (m, n, k), splits in gemm.LINEAR_ROUTES.items():
             if splits is not None:
-                self.assertTrue(1 <= m <= 16, f"unexpected M={m} in {(m, n, k)}")
+                self.assertTrue(1 <= m <= 32, f"unexpected M={m} in {(m, n, k)}")
                 self.assertIsInstance(splits, int)
                 self.assertGreater(splits, 0)
 
         for (h, m, n, k), splits in gemm.BMM_ROUTES.items():
             if splits is not None:
-                self.assertTrue(1 <= m <= 16, f"unexpected M={m} in {(h, m, n, k)}")
+                self.assertTrue(1 <= m <= 32, f"unexpected M={m} in {(h, m, n, k)}")
                 self.assertIsInstance(splits, int)
                 self.assertGreater(splits, 0)
 
         # Historically rejected #bar / #slower shapes must stay stock (None).
-        for m in (4, 6, 8, 12, 16):
+        for m in (4, 6, 8, 12, 16, 24, 32):
             self.assertIsNone(gemm.LINEAR_ROUTES[(m, 3072, 1536)])
             self.assertIsNone(gemm.LINEAR_ROUTES[(m, 3072, 768)])
-            self.assertIsNone(gemm.LINEAR_ROUTES[(m, 1024, 3072)])
             self.assertIsNone(gemm.LINEAR_ROUTES[(m, 2048, 1024)])
             self.assertIsNone(gemm.BMM_ROUTES[(16, m, 256, 512)])
             self.assertIsNone(gemm.BMM_ROUTES[(32, m, 256, 512)])
-        self.assertIsNone(gemm.LINEAR_ROUTES[(6, 1536, 3072)])
-
-        # Expected active TP4 routes.
         for m in (4, 6, 8, 12, 16):
+            self.assertIsNone(gemm.LINEAR_ROUTES[(m, 1024, 3072)])
+        for m in (24, 32):
+            self.assertIsNone(gemm.LINEAR_ROUTES[(m, 3072, 384)])
+        self.assertIsNone(gemm.LINEAR_ROUTES[(6, 1536, 3072)])
+        self.assertIsNone(gemm.LINEAR_ROUTES[(32, 1536, 3072)])
+
+        # Expected active TP4 / TP4+DCP2 / BM=32 routes.
+        for m in (4, 6, 8, 12, 16, 24, 32):
             self.assertIsNotNone(gemm.LINEAR_ROUTES[(m, 768, 3072)])
-            self.assertIsNotNone(gemm.LINEAR_ROUTES[(m, 3072, 384)])
             self.assertIsNotNone(gemm.LINEAR_ROUTES[(m, 576, 3072)])
             self.assertIsNotNone(gemm.LINEAR_ROUTES[(m, 128, 3072)])
             self.assertIsNotNone(gemm.LINEAR_ROUTES[(m, 16, 3072)])
+            self.assertEqual(gemm.BMM_ROUTES[(8, m, 512, 192)], 1)
+            self.assertEqual(gemm.BMM_ROUTES[(8, m, 256, 512)], 4)
             self.assertEqual(gemm.BMM_ROUTES[(16, m, 512, 192)], 1)
             self.assertEqual(gemm.BMM_ROUTES[(32, m, 512, 192)], 1)
+        for m in (4, 6, 8, 12, 16):
+            self.assertIsNotNone(gemm.LINEAR_ROUTES[(m, 3072, 384)])
+        for m in (24, 32):
+            self.assertEqual(gemm.LINEAR_ROUTES[(m, 1024, 3072)], 12)
 
     def test_linear_split_guards_non_contiguous_bias_and_unrouted(self) -> None:
         with mock.patch.object(gemm, "_bf16_cuda", return_value=True):
