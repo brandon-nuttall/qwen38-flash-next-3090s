@@ -668,6 +668,7 @@ def warm_hy4_indexer_kernels(runner: Any) -> int:
                     if "_paged_mqa_skip" not in failed:
                         try:
                             paged_mqa_logits(*score, early_exit=True)
+                            paged_mqa_logits(*score, early_exit=True, skip_oob=True)
                         except Exception as exc:
                             failed["_paged_mqa_skip"] = exc
                 # Group selection exactly as the indexer calls it (fused or not,
@@ -977,6 +978,44 @@ def warm_hy4_prefill_kernels(runner: Any) -> int:
                     )
                 except Exception as exc:
                     failed[f"prefill_{tag}"] = exc
+            if getattr(module, "_SPARSE_DECODE", False) and f"decode_{tag}" not in failed:
+                try:
+                    t4 = min(4, t_warm)
+                    t8 = min(8, t_warm)
+                    t16 = min(16, t_warm)
+                    hb = getattr(module, "_SPARSE_DECODE_HEAD_BLOCK", None)
+                    pm = getattr(module, "_SPARSE_DECODE_P_MODE", None)
+                    if is_swa:
+                        hk.sparse_mla(
+                            q[:t8], kv, idx[:t8], scale, sinks=sinks_arg,
+                            lengths=None, num_splits=8, use_reserved_output=use_res,
+                        )
+                        for sp in (2, 4, 8):
+                            hk.sparse_mla(
+                                q[:t16], kv, idx[:t16], scale, sinks=sinks_arg,
+                                lengths=None, num_splits=sp, use_reserved_output=use_res,
+                            )
+                        hk.sparse_mla_decode(
+                            q[:t4], kv, idx[:t4], scale, sinks=sinks_arg,
+                            lengths=None, num_splits=16, head_block=hb, p_mode=pm,
+                            use_reserved_output=use_res,
+                        )
+                    else:
+                        for sp in (2, 4, 8, 16, 32):
+                            hk.sparse_mla_decode(
+                                q[:t4], kv, idx[:t4], scale, sinks=sinks_arg,
+                                lengths=(lengths_arg[:t4] if lengths_arg is not None else None),
+                                num_splits=sp, head_block=hb, p_mode=pm,
+                                use_reserved_output=use_res,
+                            )
+                        hk.sparse_mla_decode(
+                            q[:t16], kv, idx[:t16], scale, sinks=sinks_arg,
+                            lengths=(lengths_arg[:t16] if lengths_arg is not None else None),
+                            num_splits=10, head_block=hb, p_mode=pm,
+                            use_reserved_output=use_res,
+                        )
+                except Exception as exc:
+                    failed[f"decode_{tag}"] = exc
 
     for device in devices_seen:
         try:

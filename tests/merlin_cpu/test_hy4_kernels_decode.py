@@ -29,10 +29,10 @@ class Hy4KernelsDecodeTests(unittest.TestCase):
 
     def test_decode_splits_one_wave_per_sm_and_tile_cap(self) -> None:
         expected_hg1 = {
-            68: {1: 32, 4: 16, 6: 8, 8: 8, 12: 4, 16: 4, 24: 2, 32: 2, 48: 2, 64: 2},
-            82: {1: 32, 4: 16, 6: 8, 8: 8, 12: 4, 16: 4, 24: 2, 32: 2, 48: 2, 64: 2},
-            108: {1: 32, 4: 16, 6: 16, 8: 8, 12: 8, 16: 4, 24: 4, 32: 2, 48: 2, 64: 2},
-            128: {1: 32, 4: 32, 6: 16, 8: 16, 12: 8, 16: 8, 24: 4, 32: 4, 48: 2, 64: 2},
+            68: {1: 32, 4: 16, 6: 8, 8: 8, 12: 5, 16: 4, 24: 2, 32: 2, 48: 2, 64: 2},
+            82: {1: 32, 4: 16, 6: 8, 8: 8, 12: 6, 16: 5, 24: 3, 32: 2, 48: 2, 64: 2},
+            108: {1: 32, 4: 16, 6: 16, 8: 8, 12: 8, 16: 6, 24: 4, 32: 3, 48: 2, 64: 2},
+            128: {1: 32, 4: 32, 6: 16, 8: 16, 12: 8, 16: 8, 24: 5, 32: 4, 48: 2, 64: 2},
         }
         for sms, table in expected_hg1.items():
             for rows, want in table.items():
@@ -40,15 +40,24 @@ class Hy4KernelsDecodeTests(unittest.TestCase):
                 self.assertEqual(got, want, f"sms={sms} rows={rows}: got {got}, want {want}")
                 self.assertLessEqual(rows * got, max(sms, rows * 2))
 
+        expected_hi_occ_82 = {8: 20, 12: 10, 16: 10, 24: 6, 32: 5, 48: 3, 64: 2}
+        for rows, want in expected_hi_occ_82.items():
+            got = hk.decode_splits(rows, head_groups=1, k=2048, sms=82, block_n=16, hi_occ=True)
+            self.assertEqual(got, want, f"hi_occ rows={rows}: got {got}, want {want}")
+            self.assertLessEqual(rows * got, max(2 * 82, rows * 2))
+
         # Small top-k tile cap: k=64, block_n=32 -> at most 2 splits.
         self.assertEqual(hk.decode_splits(1, head_groups=1, k=64, sms=82, block_n=32), 2)
         self.assertEqual(hk.decode_splits(1, head_groups=1, k=16, sms=82, block_n=32), 1)
 
     def test_swa_decode_splits_targets_underfilled_waves_within_workspace(self) -> None:
-        expected_hg1 = {4: 8, 8: 8, 12: 4, 16: 4, 24: 2, 32: 2, 48: 4, 64: 1}
+        expected_hg1 = {
+            68: {4: 8, 8: 8, 12: 8, 16: 8, 24: 5, 32: 4, 48: 2, 64: 2},
+            82: {4: 8, 8: 8, 12: 8, 16: 8, 24: 6, 32: 5, 48: 3, 64: 2},
+        }
         expected_hg2 = {8: 4, 16: 2, 32: 1, 48: 1}
-        for sms in (68, 82):
-            for t, want in expected_hg1.items():
+        for sms, table in expected_hg1.items():
+            for t, want in table.items():
                 got = hk.swa_decode_splits(t, head_groups=1, k=512, sms=sms)
                 self.assertEqual(got, want, f"hg=1 sms={sms} t={t}: got {got}, want {want}")
                 self.assertLessEqual(t * got, 248)
@@ -150,7 +159,7 @@ class Hy4KernelsDecodeTests(unittest.TestCase):
                 )
 
         self.assertEqual(dec_calls, [4, 16, 32, 4])
-        self.assertEqual(stk_calls, [(16, 4), (32, 2), (128, None)])
+        self.assertEqual(stk_calls, [(16, 8), (32, 5), (128, None)])
 
     def test_dcp_valid_counts_forwarded_as_lengths(self) -> None:
         sparse_dummy = hb.Hy4TritonSparseImpl.__new__(hb.Hy4TritonSparseImpl)
@@ -259,3 +268,46 @@ class Hy4KernelsDecodeTests(unittest.TestCase):
             )
             self.assertLess((out_swa.float() - ref_swa.float()).abs().max().item(), 1e-3)
             self.assertLess((lse_swa - ref_lse_swa).abs().max().item(), 1e-4)
+
+        # Packed fp8_ds_mla hi_occ (4-warp, BLOCK_N=16) and non-pow2 splits parity.
+        kv_p = torch.empty((2048, 656), dtype=torch.uint8, device=device)
+        kv_p[:, :512] = (
+            torch.randn((2048, 512), dtype=torch.bfloat16, device=device) * 0.25
+        ).to(torch.float8_e4m3fn).view(torch.uint8)
+        kv_p[:, :512].masked_fill_((kv_p[:, :512] & 0x7F) == 0x7F, 0x76)
+        kv_p[:, 512:528].view(torch.float32).copy_(
+            torch.rand((2048, 4), dtype=torch.float32, device=device) * 0.03 + 0.01
+        )
+        kv_p[:, 528:656].view(torch.bfloat16).copy_(
+            torch.randn((2048, 64), dtype=torch.bfloat16, device=device) * 0.2
+        )
+        for t, sp in ((16, 10), (24, 6), (32, 5)):
+            q_sp = torch.randn((t, 16, 576), dtype=torch.bfloat16, device=device) * 0.2
+            idx_sp = torch.randint(0, 2048, (t, 2048), dtype=torch.int32, device=device)
+            idx_sp[:, ::2] = -1
+            ref_sp, ref_lse_sp = hk.sparse_mla_decode(
+                q_sp, kv_p, idx_sp, scale, sinks=sinks_swa,
+                num_splits=16 if t <= 4 else 8, head_block=16, p_mode="ieee",
+                use_reserved_output=False,
+            )
+            got_sp, got_lse_sp = hk.sparse_mla_decode(
+                q_sp, kv_p, idx_sp, scale, sinks=sinks_swa,
+                num_splits=sp, head_block=16, p_mode="input",
+                use_reserved_output=False,
+            )
+            self.assertLess((got_sp.float() - ref_sp.float()).abs().max().item(), 1e-3)
+            self.assertLess((got_lse_sp - ref_lse_sp).abs().max().item(), 1e-4)
+
+        for t, sp in ((16, 8), (24, 6), (32, 5)):
+            q_sw = torch.randn((t, 16, 576), dtype=torch.bfloat16, device=device) * 0.2
+            idx_sw = torch.randint(0, 2048, (t, 512), dtype=torch.int32, device=device)
+            ref_sw, ref_lse_sw = hk.sparse_mla(
+                q_sw, kv_p, idx_sw, scale, sinks=sinks_swa,
+                num_splits=1, use_reserved_output=False,
+            )
+            got_sw, got_lse_sw = hk.sparse_mla(
+                q_sw, kv_p, idx_sw, scale, sinks=sinks_swa,
+                num_splits=sp, use_reserved_output=False,
+            )
+            self.assertLess((got_sw.float() - ref_sw.float()).abs().max().item(), 1e-3)
+            self.assertLess((got_lse_sw - ref_lse_sw).abs().max().item(), 1e-4)
